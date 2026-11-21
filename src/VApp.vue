@@ -247,7 +247,7 @@
                                                 @dragleave="onIndicatorDragLeave(chart.uuid, indicatorIndex)"
                                                 @drop.prevent="onIndicatorDrop(chart.uuid, indicatorIndex, $event)"
                                                 @dragend="onIndicatorDragEnd"
-                                                @mouseenter="setIndicatorHighlight(chart.uuid, indicator.typeId)"
+                                                @mouseenter="setIndicatorHighlight(chart.uuid, indicator.uuid)"
                                                 @mouseleave="setIndicatorHighlight(chart.uuid, null)"
                                             >
                                                 <div class="indicator-type flex flex-row flex-1 px-1.5 py-1.5">
@@ -397,7 +397,24 @@
                                                                     </ElSelect>
                                                                 </div>
                                                             </div>
-                                                            <component :is="getIndicatorSettingsUI(indicator.typeId)" :roamingState="$roamingState.charts.find(c => c.uuid === chart.uuid).indicators.find(i => i.uuid === indicator.uuid)   " />
+                                                            <div v-if="getIndicatorSourceValueOptions(chart, indicator).length > 1" class="attribute indicator-timeframe">
+                                                                <div class="attribute-label">Source value</div>
+                                                                <div class="attribute-value">
+                                                                    <ElSelect
+                                                                        :model-value="indicator.sourceValue ?? 0"
+                                                                        class="flex flex-1"
+                                                                        @update:model-value="setIndicatorSourceValue(chart.uuid, indicator.uuid, $event)"
+                                                                    >
+                                                                        <ElOption
+                                                                            v-for="option in getIndicatorSourceValueOptions(chart, indicator)"
+                                                                            :key="option.value"
+                                                                            :label="option.label"
+                                                                            :value="option.value"
+                                                                        />
+                                                                    </ElSelect>
+                                                                </div>
+                                                            </div>
+                                                            <component :is="getIndicatorSettingsUI(indicator.typeId)" :roamingState="$roamingState.charts.find(c => c.uuid === chart.uuid).indicators.find(i => i.uuid === indicator.uuid)   " :has-data-source="!!indicator.source" />
                                                         </div>
                                                     </div>
                                                 </div>
@@ -1022,7 +1039,7 @@
 
             const isolated = chartConfig.indicators.find(indicator => indicator.uuid === chartConfig.isolatedIndicator);
 
-            chart.setSeriesIsolated(isolated?.typeId ?? null);
+            chart.setSeriesIsolated(isolated?.uuid ?? null);
         }
 
         /**
@@ -1099,7 +1116,7 @@
             const names: Record<string, string> = {};
 
             for (const indicator of chartConfig.indicators)
-                names[indicator.typeId] ??= this.getIndicatorName(indicator);
+                names[indicator.uuid] = this.getIndicatorName(indicator);
 
             chart.setIndicatorNames(names);
         }
@@ -1157,6 +1174,43 @@
         }
 
         /**
+         * Returns the values of the indicator's data source it can read, for indicators that use
+         * an applied price. Empty when there is no such source.
+         */
+        public getIndicatorSourceValueOptions(
+            chart: { uuid: string; indicators: { uuid: string; typeId: string; name?: string; source?: string }[] },
+            indicator: { uuid: string; typeId: string; source?: string }
+        ): { value: number; label: string }[] {
+            void this.compatibilityVersion;
+
+            const runner = this.$localState.charts[chart.uuid]?.runner;
+            const parent = chart.indicators.find(candidate => candidate.uuid === indicator.source);
+
+            if (!runner || !parent || !Runner.usesAppliedPrice(indicator.typeId))
+                return [];
+
+            // The library emits OHLC as Close, Open, High, Low.
+            const titles = parent.typeId === 'OHLC' ? ['Close', 'Open', 'High', 'Low'] : getIndicatorValueTitles(parent.typeId);
+            const count = runner.getIndicatorValueCount(parent.typeId);
+
+            return Array.from({ length: count }, (_, value) => ({ value, label: titles[value] ?? `Value ${value}` }));
+        }
+
+        /**
+         * Sets which value of the data source the indicator reads and re-runs the chart.
+         */
+        public async setIndicatorSourceValue(chartId: string, indicatorId: string, value: number): Promise<void> {
+            const indicator = this.$roamingState.charts.find(chart => chart.uuid === chartId)?.indicators.find(indicator => indicator.uuid === indicatorId);
+
+            if (!indicator)
+                return;
+
+            indicator.sourceValue = value;
+
+            await this.runChart(chartId);
+        }
+
+        /**
          * Sets the indicator the given indicator runs over and re-runs the chart.
          *
          * @param indicatorId UUID of the indicator to configure.
@@ -1170,6 +1224,7 @@
                 return;
 
             indicator.source = source && source !== INDICATOR_SOURCE_TIMEFRAME ? source : undefined;
+            indicator.sourceValue = undefined;
 
             await this.runChart(chartId);
         }
@@ -1316,8 +1371,10 @@
 
                 // Indicators that ran over the removed one go back to the time-frame indicator.
                 for (const indicator of chart.indicators) {
-                    if (indicator.source === indicatorId)
+                    if (indicator.source === indicatorId) {
                         indicator.source = undefined;
+                        indicator.sourceValue = undefined;
+                    }
                 }
 
                 // The isolated indicator may be the one that was just removed, so drop the stale
@@ -1529,7 +1586,7 @@
                 this.indicatorColorPreviews[`${indicator.uuid}:${index}`] ?? color
             );
 
-            chart.setSeriesColors(indicator.typeId, colors.map(color => Series.parseColor(color)));
+            chart.setSeriesColors(indicator.uuid, colors.map(color => Series.parseColor(color)));
         }
 
         /**
@@ -1579,9 +1636,9 @@
                 return;
 
             for (const indicator of chartConfig.indicators) {
-                chart.setSeriesVisible(indicator.typeId, indicator.visible !== false);
+                chart.setSeriesVisible(indicator.uuid, indicator.visible !== false);
                 chart.setSeriesColors(
-                    indicator.typeId,
+                    indicator.uuid,
                     this.getIndicatorColors(indicator).map(color => Series.parseColor(color))
                 );
             }
@@ -1670,13 +1727,13 @@
          * faded, so the lines and bars being configured stand out from the rest of the chart.
          * Passing `null` restores every indicator to full opacity.
          */
-        public setIndicatorHighlight(chartId: string, typeId: string | null): void {
+        public setIndicatorHighlight(chartId: string, indicatorId: string | null): void {
             const chart = this.$localState.charts[chartId]?.threejs.chart;
 
             if (!chart)
                 return;
 
-            chart.setSeriesDimmed(typeId);
+            chart.setSeriesDimmed(indicatorId);
         }
 
         /**

@@ -54,6 +54,12 @@ export interface AppRoamingStateChart {
          */
         source?: string;
         /**
+         * Index of the source indicator's value the indicator reads, in the order the library
+         * emits them (e.g. OHLC is Close, Open, High, Low). Only used by indicators with an applied
+         * price; defaults to the first value.
+         */
+        sourceValue?: number;
+        /**
          * Time-frame the indicator is calculated on, as an id from `APP_TIMEFRAMES`.
          *
          * When missing or equal to the chart's time-frame, the indicator runs on the chart's

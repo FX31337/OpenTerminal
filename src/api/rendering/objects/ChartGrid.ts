@@ -248,7 +248,7 @@ export class ChartGrid extends Gfx.Object3D
 
             // Same layout as the chart's bar tooltip: colored indicator name, then the bolded
             // value title followed by the value (e.g. "OHLC: Close 1.09772").
-            const name = this.chart.getIndicatorDisplayName(line.name) || 'Series';
+            const name = this.chart.getIndicatorDisplayName(line) || 'Series';
             const valueHtml = line.valueTitle
                 ? `<b>${ChartGrid.escapeHtml(line.valueTitle)}</b> ${value}`
                 : value;
@@ -796,7 +796,7 @@ export class ChartGrid extends Gfx.Object3D
 
             const visible = this._tempVector.z <= 1 && line.worldY >= bbox.min.y && line.worldY <= bbox.max.y;
             const colorCss = `#${line.color.toString(16).padStart(6, '0')}`;
-            const text = `<span style="color:${colorCss}">${ChartGrid.escapeHtml(this.chart.getIndicatorDisplayName(line.name))}</span>&nbsp;${line.value.toFixed(this.chart.priceDigits)}`;
+            const text = `<span style="color:${colorCss}">${ChartGrid.escapeHtml(this.chart.getIndicatorDisplayName(line))}</span>&nbsp;${line.value.toFixed(this.chart.priceDigits)}`;
 
             if (visible) {
                 const screenX = (this._tempVector.x + 1) * 0.5 * clientWidth;

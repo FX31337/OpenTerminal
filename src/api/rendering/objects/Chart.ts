@@ -16,6 +16,8 @@ export interface ChartLastPriceLine {
     series: Series;
     /** Name of the indicator. */
     name: string;
+    /** Front-end UUID of the indicator the series belongs to. */
+    uid: string;
     /** Title of the value the line marks (e.g. "Close" for OHLC), or an empty string. */
     valueTitle: string;
     /** The last value (the close price for OHLC indicators). */
@@ -241,32 +243,25 @@ export class Chart extends Gfx.Object3D
     }
 
     /**
-     * Returns the series whose indicator name matches the given indicator type id, or null.
+     * Returns the series belonging to the indicator with the given front-end UUID, or null.
      *
-     * The wasm layer names indicators like `(42) MA`, while the UI knows them as `MA`, so the
-     * leading `(index) ` prefix is stripped before comparing. Series order does not match the
-     * configured indicator order, so matching by name is the only reliable option.
+     * Indicators of the same type share their `indicator_info.name`, so the UUID the runner
+     * assigns to each instance is the only way to tell them apart.
      */
-    public findSeriesByIndicatorType(typeId: string): Series | null {
+    public findSeriesByUid(uid: string): Series | null {
         for (const series of this.series) {
-            const name = series.data?.indicator_info?.name;
-
-            if (!name)
-                continue;
-
-            if (Chart.stripIndicatorIndex(name) === typeId)
+            if (series.data?.indicator_info?.uid === uid)
                 return series;
         }
 
         return null;
     }
 
-    /** User-given indicator names by indicator type id, shown in the chart's popups. */
+    /** User-given indicator names by indicator UUID, shown in the chart's popups. */
     private indicatorNames: Record<string, string> = {};
 
     /**
-     * Sets the names the popups show for the indicators, keyed by indicator type id.
-     * The first indicator of a type wins, because series are matched by type.
+     * Sets the names the popups show for the indicators, keyed by indicator UUID.
      */
     public setIndicatorNames(names: Record<string, string>): void {
         this.indicatorNames = names;
@@ -274,13 +269,13 @@ export class Chart extends Gfx.Object3D
     }
 
     /**
-     * Returns the name to show for a series' `indicator_info.name` (e.g. `(42) MA`): the
-     * user-given name, or the type id when none is set.
+     * Returns the name to show for a series: the user-given name, or the indicator type id when
+     * none is set.
      */
-    public getIndicatorDisplayName(rawName: string | undefined): string {
-        const typeId = Chart.stripIndicatorIndex(rawName ?? '');
+    public getIndicatorDisplayName(info: { name?: string; uid?: string } | undefined): string {
+        const typeId = Chart.stripIndicatorIndex(info?.name ?? '');
 
-        return this.indicatorNames[typeId]?.trim() || typeId;
+        return this.indicatorNames[info?.uid ?? '']?.trim() || typeId;
     }
 
     /**
@@ -315,13 +310,11 @@ export class Chart extends Gfx.Object3D
      * Hidden series are skipped by rendering and by the last-price lines, so they disappear from
      * the chart entirely without losing their data.
      */
-    public setSeriesVisible(typeId: string, visible: boolean): void {
+    public setSeriesVisible(uid: string, visible: boolean): void {
         let changed = false;
 
         for (const series of this.series) {
-            const name = series.data?.indicator_info?.name;
-
-            if (!name || Chart.stripIndicatorIndex(name) !== typeId)
+            if (series.data?.indicator_info?.uid !== uid)
                 continue;
 
             if (series.visible === visible)
@@ -346,11 +339,11 @@ export class Chart extends Gfx.Object3D
      * other indicators, but the hovered one is shown at full opacity as well, so it can be compared
      * against the isolated one.
      *
-     * @param highlightedTypeId Indicator type to keep at full opacity, or `null` for none.
+     * @param highlightedUid UUID of the indicator to keep at full opacity, or `null` for none.
      * @param dimFactor Opacity applied to the other indicators, 0..1.
      */
-    public setSeriesDimmed(highlightedTypeId: string | null, dimFactor: number = Chart.DIMMED_OPACITY): void {
-        this.hoveredTypeId = highlightedTypeId;
+    public setSeriesDimmed(highlightedUid: string | null, dimFactor: number = Chart.DIMMED_OPACITY): void {
+        this.hoveredUid = highlightedUid;
         this.applySeriesDimming(dimFactor);
     }
 
@@ -360,23 +353,23 @@ export class Chart extends Gfx.Object3D
      * This is the persistent counterpart of the hover highlight — it is driven by the chart's
      * "Isolate" selector rather than by the pointer. Passing `null` turns isolation off.
      *
-     * @param isolatedTypeId Indicator type to keep at full opacity, or `null` to show everything.
+     * @param isolatedUid UUID of the indicator to keep at full opacity, or `null` to show everything.
      * @param dimFactor Opacity applied to the other indicators, 0..1.
      */
-    public setSeriesIsolated(isolatedTypeId: string | null, dimFactor: number = Chart.DIMMED_OPACITY): void {
-        this.isolatedTypeId = isolatedTypeId;
+    public setSeriesIsolated(isolatedUid: string | null, dimFactor: number = Chart.DIMMED_OPACITY): void {
+        this.isolatedUid = isolatedUid;
         this.applySeriesDimming(dimFactor);
     }
 
     /**
-     * Indicator type the user isolated through the chart's "Isolate" selector, or `null`.
+     * Indicator the user isolated through the chart's "Isolate" selector, or `null`.
      */
-    public isolatedTypeId: string | null = null;
+    public isolatedUid: string | null = null;
 
     /**
-     * Indicator type whose settings panel is currently hovered, or `null`.
+     * Indicator whose settings panel is currently hovered, or `null`.
      */
-    private hoveredTypeId: string | null = null;
+    private hoveredUid: string | null = null;
 
     /**
      * Pushes the current dim factors to every series and redraws the parts of the grid that mirror
@@ -388,16 +381,15 @@ export class Chart extends Gfx.Object3D
     private applySeriesDimming(dimFactor: number): void {
         const highlighted = new Set<string>();
 
-        if (this.isolatedTypeId !== null)
-            highlighted.add(this.isolatedTypeId);
+        if (this.isolatedUid !== null)
+            highlighted.add(this.isolatedUid);
 
-        if (this.hoveredTypeId !== null)
-            highlighted.add(this.hoveredTypeId);
+        if (this.hoveredUid !== null)
+            highlighted.add(this.hoveredUid);
 
         for (const series of this.series) {
-            const name = series.data?.indicator_info?.name;
-            const typeId = name ? Chart.stripIndicatorIndex(name) : null;
-            const dimmed = highlighted.size > 0 && (typeId === null || !highlighted.has(typeId));
+            const uid = series.data?.indicator_info?.uid;
+            const dimmed = highlighted.size > 0 && (!uid || !highlighted.has(uid));
 
             series.setDimFactor(dimmed ? dimFactor : 1);
         }
@@ -417,13 +409,11 @@ export class Chart extends Gfx.Object3D
      *
      * Passing an empty array clears the overrides, so the series falls back to its palette colors.
      */
-    public setSeriesColors(typeId: string, colors: (number | null)[]): void {
+    public setSeriesColors(uid: string, colors: (number | null)[]): void {
         let changed = false;
 
         for (const series of this.series) {
-            const name = series.data?.indicator_info?.name;
-
-            if (!name || Chart.stripIndicatorIndex(name) !== typeId)
+            if (series.data?.indicator_info?.uid !== uid)
                 continue;
 
             series.setColorOverrides(colors);
@@ -470,6 +460,7 @@ export class Chart extends Gfx.Object3D
             result.push({
                 series,
                 name: info?.name ?? '',
+                uid: info?.uid ?? '',
                 valueTitle: Chart.getValueTitles(info?.name)[valueIndex] ?? '',
                 value,
                 // Price series are shifted by scrollY, so their last-price line must follow.
@@ -878,7 +869,7 @@ export class Chart extends Gfx.Object3D
                 if (timeMs === 0 && bar.time_ms > 0)
                     timeMs = bar.time_ms;
 
-                const name = this.getIndicatorDisplayName(series.data?.indicator_info?.name) || 'Series';
+                const name = this.getIndicatorDisplayName(series.data?.indicator_info) || 'Series';
                 const color = Series.formatColor(series.color);
 
                 lines.push(

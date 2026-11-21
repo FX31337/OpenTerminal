@@ -14,7 +14,7 @@
             </div>
         </div>
 
-        <div class="attribute">
+        <div v-if="!hasDataSource" class="attribute">
             <div class="attribute-label">
                 Applied Price
             </div>
@@ -85,6 +85,10 @@
     {
         @Prop({ required: true })
         public roamingState!: Object;
+
+        /** Whether the indicator reads another indicator, which replaces the applied price. */
+        @Prop({ default: false })
+        public hasDataSource!: boolean;
 
     }
 

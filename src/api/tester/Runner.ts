@@ -95,16 +95,50 @@ export class Runner extends Test {
         return Runner.compatibilityLib;
     }
 
+    /** Whether the indicator type has an applied price, which a parent's value can replace. */
+    public static usesAppliedPrice(typeId: string): boolean {
+        const defaults = AppStaticSettings.indicators.find(ind => ind.typeId === typeId)?.defaultConfig;
+
+        return defaults !== undefined && 'applied_price' in defaults;
+    }
+
+    private static valueCountCache = new Map<string, number>();
+
+    /**
+     * Returns how many values (`GetModeCount()`) an indicator of the given type provides, in the
+     * library's own order. Returns 0 until `loadCompatibilityLibrary()` has resolved.
+     */
+    public getIndicatorValueCount(typeId: string): number {
+        const cached = Runner.valueCountCache.get(typeId);
+        const lib = Runner.compatibilityLibSync;
+
+        if (cached !== undefined || !lib)
+            return cached ?? 0;
+
+        const indicator = Runner.instantiate(lib, typeId, {});
+
+        try {
+            const count = indicator.GetModeCount();
+            Runner.valueCountCache.set(typeId, count);
+
+            return count;
+        }
+        finally {
+            indicator.delete();
+        }
+    }
+
     /**
      * Tells whether an indicator of `parentIndicatorTypeId` can be the data source of an
-     * indicator of `indicatorTypeId`.
+     * indicator of `indicatorTypeId`, reading the parent's value `valueIndex`.
      *
      * Both are instantiated with their default config and asked through
      * `Tester.OnCheckIfSuitableDataSource()`. Returns `false` until
      * `loadCompatibilityLibrary()` has resolved.
      */
-    public checkIndicatorSourceCompatibility(indicatorTypeId: string, parentIndicatorTypeId: string): boolean {
-        const key = `${indicatorTypeId}<-${parentIndicatorTypeId}`;
+    public checkIndicatorSourceCompatibility(indicatorTypeId: string, parentIndicatorTypeId: string, valueIndex: number = 0): boolean {
+        const retarget = Runner.usesAppliedPrice(indicatorTypeId);
+        const key = `${indicatorTypeId}<-${parentIndicatorTypeId}:${retarget ? valueIndex : -1}`;
         const cached = Runner.compatibilityCache.get(key);
 
         if (cached !== undefined)
@@ -124,7 +158,7 @@ export class Runner extends Test {
             const parent = Runner.instantiate(lib, parentIndicatorTypeId, {});
             created.push(parent);
 
-            suitable = lib.Tester.OnCheckIfSuitableDataSource(indicator as any, parent as any);
+            suitable = lib.Tester.OnCheckIfSuitableDataSource(indicator as any, parent as any, retarget ? valueIndex : -1);
 
             console.log(`Indicator source compatibility for ${key}: ${suitable}`);
         }
@@ -205,6 +239,8 @@ export class Runner extends Test {
 
                 const indicator = track(Runner.instantiate(lib, indicatorConfig.typeId, indicatorConfig.config));
                 indicator.SetName(indicatorConfig.typeId);
+                // Indicators of the same type share their name, so the chart matches series by UUID.
+                indicator.SetUid(indicatorConfig.uuid);
 
                 // Indicators start out named after their type.
                 if (!indicatorConfig.name?.trim())
@@ -215,8 +251,13 @@ export class Runner extends Test {
                     ? configs.find(candidate => candidate.uuid === indicatorConfig.source)
                     : undefined;
 
-                if (parentConfig && parentConfig !== indicatorConfig && !building.has(parentConfig.uuid))
+                if (parentConfig && parentConfig !== indicatorConfig && !building.has(parentConfig.uuid)) {
                     indicator.SetSource(build(parentConfig));
+
+                    // Indicators with an applied price read a value of the parent instead of it.
+                    if (Runner.usesAppliedPrice(indicatorConfig.typeId))
+                        indicator.SetSourceValueIndex(indicatorConfig.sourceValue ?? 0);
+                }
                 else
                     indicator.SetSource(getTimeframe(indicatorTimeframe));
 

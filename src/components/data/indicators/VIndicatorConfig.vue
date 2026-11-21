@@ -46,7 +46,19 @@
         @Prop({ required: true })
         public roamingState!: { typeId: string; config: Record<string, any> };
 
+        /** Whether the indicator reads another indicator, which replaces the applied price. */
+        @Prop({ default: false })
+        public hasDataSource!: boolean;
+
         public get fields(): IndicatorField[] {
+            const fields = this.allFields;
+
+            return this.hasDataSource
+                ? fields.filter(field => field.key !== 'applied_price')
+                : fields;
+        }
+
+        private get allFields(): IndicatorField[] {
             const appliedPrice = [
                 { label: 'Open', value: 'open' },
                 { label: 'High', value: 'high' },
