@@ -2,6 +2,7 @@ import * as Gfx from 'three';
 import { Bar } from './Bar';
 import { type TesterValuesColumns } from 'fx31337-wasm/lib/types/TesterValuesColumns';
 import { Chart } from './Chart';
+import { type ChartPane } from './ChartPane';
 import { Renderer } from './../Renderer';
 
 export enum SeriesType {
@@ -33,6 +34,15 @@ export class Series extends Gfx.Object3D
      * The chart to which this series belongs.
      */
     public chart: Chart;
+
+    /**
+     * The pane this series is drawn in.
+     *
+     * The pane provides the value window the series is mapped through and the vertical offset the
+     * series is placed at, so several panes can stack up in one chart. Assigned by
+     * `Chart.assignSeriesToPanes()`; `null` until the chart has distributed its series.
+     */
+    public pane: ChartPane | null = null;
 
     /** Number of currently allocated bars */
     private numBarsAllocated: number = 0;
@@ -149,8 +159,8 @@ export class Series extends Gfx.Object3D
     /**
      * Multiplier applied to every alpha this series computes, in the range 0..1.
      *
-     * Used to fade the series that do not belong to the indicator whose settings are being hovered
-     * (see `Chart.setSeriesDimmed()`). It is applied on top of the edge fade, so a dimmed series
+     * Used to fade the series that do not belong to the isolated indicator (see
+     * `Chart.setSeriesIsolated()`). It is applied on top of the edge fade, so a dimmed series
      * still fades out at the chart borders instead of turning into a hard-edged band.
      */
     public dimFactor: number = 1;
@@ -183,9 +193,17 @@ export class Series extends Gfx.Object3D
     }
 
     /**
-     * Converts a raw indicator value of this series into a world-space Y coordinate inside the chart.
+     * Converts a raw indicator value of this series into a world-space Y coordinate inside its
+     * pane, i.e. `0` is the bottom of the pane.
+     *
+     * The series' own kind decides which window is used: a pane can hold both price and range
+     * series at once (e.g. OHLC and RSI on the same grid), and a 0..100 oscillator mapped through
+     * the price window would land far outside the pane and never be drawn.
      */
     public valueToWorldY(value: number): number {
+        if (this.pane)
+            return this.pane.valueToWorldY(value, this.isPriceSeries);
+
         return this.isPriceSeries
             ? this.chart.priceToWorldY(value)
             : this.chart.valueToWorldY(value);
@@ -205,18 +223,25 @@ export class Series extends Gfx.Object3D
     }
 
     /**
-     * World units per raw indicator value. Price series are mapped onto the chart's price window,
-     * non-price series onto a fixed 0..100 range.
+     * World units per raw indicator value, taken from the window this series is mapped through.
+     *
+     * A pane can hold both price and range series, so the series' own kind decides the window.
      */
     public get unitsPerValue(): number {
-        const chartHeight = this.chart.chartHeight;
+        const pane = this.pane;
 
-        if (!this.isPriceSeries)
-            return chartHeight / 100;
+        if (!pane)
+            return 0;
 
-        const priceRange = this.chart.priceMax - this.chart.priceMin;
+        if (this.isPriceSeries) {
+            const priceRange = pane.priceMax - pane.priceMin;
 
-        return priceRange > 0 ? chartHeight / priceRange : 0;
+            return priceRange > 0 ? pane.height / priceRange : 0;
+        }
+
+        const valueRange = pane.valueMax - pane.valueMin;
+
+        return valueRange > 0 ? pane.height / valueRange : 0;
     }
 
     /**
@@ -782,20 +807,21 @@ export class Series extends Gfx.Object3D
     }
 
     /**
-     * Computes fade alpha for a bar, fading near all four chart edges (left, right, top, bottom).
-     * Returns 0 when the bar falls completely outside the chart bounds on either axis.
-     * `posX`/`minY`/`maxY` are Series-local coordinates; this.position offsets (applied by
-     * Chart for scrolling) are added to compare against the Chart's own bounding box.
+     * Computes fade alpha for a bar, fading near all four edges of the series' pane (left, right,
+     * top, bottom). Returns 0 when the bar falls completely outside the pane's bounds on either
+     * axis. `posX`/`minY`/`maxY` are Series-local coordinates; this.position offsets (applied by
+     * Chart for scrolling and pane stacking) are added to compare against the pane's own box.
      */
     private computeEdgeFadeAlpha(posX: number, minY: number, maxY: number): number {
-        const bbox = this.chart.getBBox();
+        const pane = this.pane;
+        const bbox = pane ? pane.getBBox() : this.chart.getBBox();
 
         const worldX = this.position.x + posX;
         const worldMinY = this.position.y + minY;
         const worldMaxY = this.position.y + maxY;
 
         const fadeDistanceX = this.chart.verticalLineDistance / 4;
-        const fadeDistanceY = this.chart.horizontalLineDistance / 4;
+        const fadeDistanceY = (pane ? pane.horizontalLineDistance : this.chart.horizontalLineDistance) / 4;
 
         const distToEdgeX = Math.min(worldX - bbox.min.x, bbox.max.x - worldX);
         if (distToEdgeX <= 0)

@@ -1,6 +1,6 @@
 import { shallowReactive } from "vue";
 import { type Chart } from "../rendering/objects/Chart";
-import { type ChartGrid } from "../rendering/objects/ChartGrid";
+import { type ChartPane } from "../rendering/objects/ChartPane";
 import { type AppRoamingState } from "./AppRoamingState";
 import { VApp } from "@/VApp.vue";
 import { Runner } from "../tester/Runner";
@@ -8,14 +8,15 @@ import { Runner } from "../tester/Runner";
 export type AppLocalStateChart = {
     threejs: {
         chart: Chart;
-        grid: ChartGrid;
+        /** The vertically stacked panes (grids) of the chart, topmost first. */
+        panes: ChartPane[];
     };
     runner: Runner;
 };
 
 export type AppLocalStateType = {
     charts: Record<string, AppLocalStateChart>;
-    mounted(chart: Chart, grid: ChartGrid, chartConfig: any): void;
+    mounted(chart: Chart, chartConfig: any): void;
     unmounted(chartId: string): void;
 
 };
@@ -38,16 +39,16 @@ export const AppLocalState = {
     },
 
     /**
-     * Mount a new chart and its corresponding grid into the local state.
+     * Mount a new chart and its panes into the local state.
      * 
      * @param chart The Three.js chart object to mount.
-     * @param grid The Three.js chart grid object to mount.
+     * @param chartConfig The roaming state configuration of the chart.
      */
-    mounted(chart: Chart, grid: ChartGrid, chartConfig: any) {
+    mounted(chart: Chart, chartConfig: any) {
         this.charts[chart.uuid] = {
             threejs: {
                 chart,
-                grid
+                panes: chart.panes
             },
             runner: new Runner(chart, chartConfig)
         };

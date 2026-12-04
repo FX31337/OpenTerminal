@@ -1,6 +1,7 @@
 import * as Gfx from 'three';
 import { Series } from './Series';
-import { ChartGrid } from './ChartGrid';
+import { type ChartGrid } from './ChartGrid';
+import { ChartPane, type ChartLastPriceLine } from './ChartPane';
 import { Renderer } from './../Renderer';
 import { AppStaticSettings } from '../../data/AppStaticSettings';
 import { type TesterValuesColumns } from 'fx31337-wasm/lib/types/TesterValuesColumns';
@@ -8,30 +9,17 @@ import { type TesterIndicatorInfo } from 'fx31337-wasm/lib/types/TesterIndicator
 import { type IndicatorDataEntry } from 'fx31337-wasm/lib/types/IndicatorDataEntry';
 import { ENUM_IDATA_VALUE_RANGE } from 'fx31337-wasm/lib/types/enums/ENUM_IDATA_VALUE_RANGE';
 
+export type { ChartLastPriceLine } from './ChartPane';
+
 /**
- * A horizontal line marking the last value of a single price indicator.
+ * Where an indicator dragged over the chart would be dropped.
+ *
+ * `pane` moves the indicator into an existing grid, `insert` creates a new grid at the given
+ * position of the stack and moves the indicator into it.
  */
-export interface ChartLastPriceLine {
-    /** The series the value comes from. */
-    series: Series;
-    /** Name of the indicator. */
-    name: string;
-    /** Front-end UUID of the indicator the series belongs to. */
-    uid: string;
-    /** Title of the value the line marks (e.g. "Close" for OHLC), or an empty string. */
-    valueTitle: string;
-    /** The last value (the close price for OHLC indicators). */
-    value: number;
-    /** World-space Y coordinate of the line inside the chart. */
-    worldY: number;
-    /** Line color as 0xRRGGBB. */
-    color: number;
-    /**
-     * How strongly the line is dimmed, 0..1. Mirrors `Series.dimFactor`, so the line fades together
-     * with the series it belongs to.
-     */
-    dimFactor: number;
-}
+export type ChartIndicatorDropTarget =
+    | { kind: 'pane'; pane: ChartPane }
+    | { kind: 'insert'; index: number };
 
 export class Chart extends Gfx.Object3D
 {
@@ -51,15 +39,49 @@ export class Chart extends Gfx.Object3D
     public series: Series[] = [];
 
     /**
-     * The grid of the chart. This will be used to display the grid lines on the chart.
+     * The vertically stacked panes (grids) of the chart, topmost first.
+     *
+     * The price pane holds the price indicators. Every further pane holds indicators that use a
+     * different value range (e.g. RSI or MACD), so they get their own value window instead of
+     * being squeezed into the price axis.
      */
-    public grid: ChartGrid = new ChartGrid(this);
+    public panes: ChartPane[] = [];
+
+    /**
+     * The pane that holds the price indicators.
+     *
+     * It is the pane the chart was created with, but it can be removed like any other grid — the
+     * remaining grid that holds price indicators takes over its role. Panes can be reordered and
+     * detached, so `panes[0]` is not necessarily the price pane. Indicators without an explicit
+     * pane assignment are drawn here, and the price axis getters read their window from it.
+     */
+    public pricePane!: ChartPane;
+
+    /**
+     * The grid of the price pane.
+     *
+     * Kept for callers that only ever dealt with a single grid; use `panes` for anything that has
+     * to handle every pane.
+     */
+    public get grid(): ChartGrid {
+        return this.pricePane.grid;
+    }
 
     /**
      * Releases the DOM elements the chart created. Call after removing the chart from the scene.
      */
     public dispose(): void {
-        this.grid.dispose();
+        for (const pane of this.panes)
+            pane.dispose();
+
+        for (const mesh of this.hoverColumnMeshes.values()) {
+            this.remove(mesh);
+            mesh.geometry.dispose();
+        }
+
+        this.hoverColumnMeshes.clear();
+        this.hoverColumnMaterial?.dispose();
+        this.hoverColumnMaterial = null;
     }
 
     /**
@@ -83,13 +105,39 @@ export class Chart extends Gfx.Object3D
     public barSpacing: number = 0.05;
 
     /**
-     * Fixed height of the chart in world units. The chart's vertical extent never depends on the
-     * data any more — indicator values are mapped into this range instead.
+     * Height of a single pane in world units. Every pane has the same height; the chart's total
+     * height is `panes.length * fixedChartHeight` plus the gaps between the panes.
      */
     public fixedChartHeight: number = 1.0;
 
     /**
-     * Number of horizontal grid lines in the chart. There are always exactly this many lines.
+     * Vertical gap between two adjacent panes, in world units.
+     *
+     * The gap keeps the grids visually separate, so it is easy to tell where one grid ends and the
+     * next one starts. It also leaves room for the indicator names above each grid and the time
+     * labels under it.
+     */
+    public paneGap: number = 0.3;
+
+    /**
+     * How far, in world units, an insert zone reaches into a grid from the gap next to it.
+     *
+     * The zone between two grids is the whole `paneGap` plus this tolerance on both sides, so the
+     * gap is easy to hit without stealing a noticeable part of the grids.
+     */
+    public indicatorInsertBand: number = 0.02;
+
+    /**
+     * Height, in world units, of the insert zone above the topmost grid and below the bottom-most
+     * one.
+     *
+     * Dropping an indicator there creates a new grid at the very top or the very bottom of the
+     * stack. The zone is taller than a gap, because it is the only way to reach those two
+     * positions and it also covers the title strip and the time labels drawn outside the grids.
+     */
+    public indicatorInsertEdge: number = 0.2;
+    /**
+     * Number of horizontal grid lines in a pane. There are always exactly this many lines.
      */
     public maxHorizontalLines: number = 20;
 
@@ -106,44 +154,72 @@ export class Chart extends Gfx.Object3D
     public minVerticalLineDistance: number = 0.05;
 
     /**
-     * Lowest price of the initial price window. Aligned to a multiple of `priceStep`.
+     * Lowest price of the price pane's window. Aligned to a multiple of `priceStep`.
      */
-    public priceMin: number = 0;
+    public get priceMin(): number {
+        return this.pricePane?.priceMin ?? 0;
+    }
 
     /**
-     * Highest price of the initial price window. Always `priceMin + maxHorizontalLines * priceStep`.
+     * Highest price of the price pane's window.
      */
-    public priceMax: number = 1;
+    public get priceMax(): number {
+        return this.pricePane?.priceMax ?? 1;
+    }
 
     /**
-     * Price difference between two adjacent horizontal lines.
+     * Price difference between two adjacent horizontal lines of the price pane.
      */
-    public priceStep: number = 0;
+    public get priceStep(): number {
+        return this.pricePane?.priceStep ?? 0;
+    }
 
     /**
      * Number of decimal digits used to display prices. Taken from the `symbol_digits` of the first
      * price indicator, because a chart only ever displays a single symbol.
      */
-    public priceDigits: number = 5;
+    public get priceDigits(): number {
+        return this.pricePane?.priceDigits ?? 5;
+    }
 
     /**
      * Whether the chart contains at least one price indicator. When false, the chart has no price
      * axis and non-price indicators are mapped onto a fixed 0..100 range.
      */
-    public hasPriceIndicator: boolean = false;
+    public get hasPriceIndicator(): boolean {
+        return this.pricePane?.hasPriceSeries ?? false;
+    }
 
     /**
      * The width of the chart. This is calculated based on the bounding box of the chart.
+     *
+     * The box grows to cover panes that were dragged out of the stack, so this is the extent of
+     * everything the chart draws. Use `baseChartWidth` for the bar grid itself.
      */
     public get chartWidth(): number {
         return this.getBBox().max.x - this.getBBox().min.x;
     }
 
     /**
-     * The height of the chart. This is a fixed value — see `fixedChartHeight`.
+     * Width of the bar grid itself, i.e. the width every pane is drawn at.
+     *
+     * Derived from the *initial* bar count, so it does not change when the chart is zoomed or when
+     * a pane is dragged out of the stack. The series are positioned from this, so a detached pane
+     * does not shift the bars of the stacked ones.
+     */
+    public get baseChartWidth(): number {
+        return this.numInitialBars * (this.barWidth + this.barSpacing);
+    }
+
+    /**
+     * The height of the chart, i.e. the combined height of all of its panes and the gaps between
+     * them.
      */
     public get chartHeight(): number {
-        return this.fixedChartHeight;
+        if (this.panes.length === 0)
+            return 0;
+
+        return this.panes.length * this.fixedChartHeight + (this.panes.length - 1) * this.paneGap;
     }
 
     /**
@@ -158,12 +234,12 @@ export class Chart extends Gfx.Object3D
     }
 
     /**
-     * Current vertical distance between horizontal grid lines.
+     * Current vertical distance between horizontal grid lines of a pane.
      *
      * Zooming is horizontal only, so the vertical spacing never changes with the zoom level.
      */
     public get horizontalLineDistance(): number {
-        return this.chartHeight / this.maxHorizontalLines;
+        return this.fixedChartHeight / this.maxHorizontalLines;
     }
 
     /**
@@ -177,7 +253,7 @@ export class Chart extends Gfx.Object3D
      * The initial (zoom x1) horizontal distance between grid lines, based on the bar width and spacing.
      */
     public get initialHorizontalLineDistance(): number {
-        return this.chartHeight / this.maxHorizontalLines;
+        return this.fixedChartHeight / this.maxHorizontalLines;
     }
 
     /**
@@ -191,23 +267,17 @@ export class Chart extends Gfx.Object3D
     }
 
     /**
-     * Converts a price into a world-space Y coordinate inside the chart.
+     * Converts a price into a world-space Y coordinate inside the price pane.
      */
     public priceToWorldY(price: number): number {
-        if (!this.hasPriceIndicator || this.priceMax <= this.priceMin)
-            return 0;
-
-        return (price - this.priceMin) / (this.priceMax - this.priceMin) * this.chartHeight;
+        return this.pricePane?.valueToWorldY(price) ?? 0;
     }
 
     /**
-     * Converts a world-space Y coordinate inside the chart back into a price.
+     * Converts a world-space Y coordinate inside the price pane back into a price.
      */
     public worldYToPrice(worldY: number): number {
-        if (!this.hasPriceIndicator || this.priceMax <= this.priceMin)
-            return 0;
-
-        return this.priceMin + (worldY / this.chartHeight) * (this.priceMax - this.priceMin);
+        return this.pricePane?.worldYToValue(worldY) ?? 0;
     }
 
     /**
@@ -222,12 +292,13 @@ export class Chart extends Gfx.Object3D
     public static readonly DEFAULT_VALUE_MAX: number = 100;
 
     /**
-     * Converts a non-price indicator value into a world-space Y coordinate inside the chart.
+     * Converts a non-price indicator value into a world-space Y coordinate inside the first
+     * (price) pane.
      *
-     * The value is mapped from the given window onto the chart's full height, so `valueMin` sits
-     * at the bottom of the chart and `valueMax` at the top. The window defaults to 0..100, but
+     * The value is mapped from the given window onto the pane's full height, so `valueMin` sits
+     * at the bottom of the pane and `valueMax` at the top. The window defaults to 0..100, but
      * indicators that use another scale (e.g. WPR, which is -100..0) pass their own window —
-     * otherwise their values would be mapped outside of the chart and never be drawn.
+     * otherwise their values would be mapped outside of the pane and never be drawn.
      */
     public valueToWorldY(
         value: number,
@@ -239,7 +310,7 @@ export class Chart extends Gfx.Object3D
         if (!Number.isFinite(range) || range <= 0)
             return 0;
 
-        return (value - valueMin) / range * this.chartHeight;
+        return (value - valueMin) / range * this.fixedChartHeight;
     }
 
     /**
@@ -265,7 +336,11 @@ export class Chart extends Gfx.Object3D
      */
     public setIndicatorNames(names: Record<string, string>): void {
         this.indicatorNames = names;
-        this.grid.updateLabels();
+
+        for (const pane of this.panes) {
+            pane.grid.updateLabels();
+            pane.refreshTitle();
+        }
     }
 
     /**
@@ -330,28 +405,10 @@ export class Chart extends Gfx.Object3D
     }
 
     /**
-     * Fades every series except the ones belonging to `highlightedTypeId`.
-     *
-     * Used while the user hovers an indicator's settings, so the indicator being configured stands
-     * out from the rest of the chart. Passing `null` restores every series to full opacity.
-     *
-     * When an indicator is isolated (see `setSeriesIsolated()`) the isolation keeps dimming the
-     * other indicators, but the hovered one is shown at full opacity as well, so it can be compared
-     * against the isolated one.
-     *
-     * @param highlightedUid UUID of the indicator to keep at full opacity, or `null` for none.
-     * @param dimFactor Opacity applied to the other indicators, 0..1.
-     */
-    public setSeriesDimmed(highlightedUid: string | null, dimFactor: number = Chart.DIMMED_OPACITY): void {
-        this.hoveredUid = highlightedUid;
-        this.applySeriesDimming(dimFactor);
-    }
-
-    /**
      * Isolates a single indicator: it stays at full opacity while every other indicator is faded.
      *
-     * This is the persistent counterpart of the hover highlight — it is driven by the chart's
-     * "Isolate" selector rather than by the pointer. Passing `null` turns isolation off.
+     * This is driven by the chart's "Isolate" selector rather than by the pointer. Passing `null`
+     * turns isolation off.
      *
      * @param isolatedUid UUID of the indicator to keep at full opacity, or `null` to show everything.
      * @param dimFactor Opacity applied to the other indicators, 0..1.
@@ -367,25 +424,17 @@ export class Chart extends Gfx.Object3D
     public isolatedUid: string | null = null;
 
     /**
-     * Indicator whose settings panel is currently hovered, or `null`.
-     */
-    private hoveredUid: string | null = null;
-
-    /**
      * Pushes the current dim factors to every series and redraws the parts of the grid that mirror
      * them.
      *
-     * The isolated indicator and the hovered one are both kept at full opacity; everything else is
-     * faded. When neither is set every series is drawn normally.
+     * The isolated indicator is kept at full opacity; everything else is faded. When no indicator
+     * is isolated every series is drawn normally.
      */
     private applySeriesDimming(dimFactor: number): void {
         const highlighted = new Set<string>();
 
         if (this.isolatedUid !== null)
             highlighted.add(this.isolatedUid);
-
-        if (this.hoveredUid !== null)
-            highlighted.add(this.hoveredUid);
 
         for (const series of this.series) {
             const uid = series.data?.indicator_info?.uid;
@@ -394,10 +443,12 @@ export class Chart extends Gfx.Object3D
             series.setDimFactor(dimmed ? dimFactor : 1);
         }
 
-        // The last-price lines and their labels are drawn by the grid, which reads the series' dim
-        // factors, so it has to be redrawn as well.
-        this.grid.updateColors();
-        this.grid.updateLabels();
+        // The last-price lines and their labels are drawn by the grids, which read the series' dim
+        // factors, so they have to be redrawn as well.
+        for (const pane of this.panes) {
+            pane.grid.updateColors();
+            pane.grid.updateLabels();
+        }
     }
 
     /** Opacity applied to the indicators that are not being configured. */
@@ -425,7 +476,8 @@ export class Chart extends Gfx.Object3D
     }
 
     /**
-     * Returns one entry per price indicator that has a single value or four values (OHLC).
+     * Returns one entry per price indicator of every pane that has a single value or four values
+     * (OHLC).
      *
      * The value used is the indicator's last value — the close price for OHLC indicators. Price
      * indicators with any other number of values are skipped, as their last value cannot be
@@ -434,42 +486,8 @@ export class Chart extends Gfx.Object3D
     public get lastPriceLines(): ChartLastPriceLine[] {
         const result: ChartLastPriceLine[] = [];
 
-        for (const series of this.series) {
-            if (!series.isPriceSeries)
-                continue;
-
-            // Hidden indicators must not contribute a last-price line.
-            if (!series.visible)
-                continue;
-
-            const values = series.lastValues;
-
-            // Only single-value and OHLC indicators have a meaningful last price.
-            if (values.length !== 1 && values.length !== 4)
-                continue;
-
-            // For OHLC indicators the last value is the close price.
-            const valueIndex = values.length === 4 ? 3 : 0;
-            const value = values[valueIndex];
-
-            if (!Number.isFinite(value))
-                continue;
-
-            const info = series.data?.indicator_info;
-
-            result.push({
-                series,
-                name: info?.name ?? '',
-                uid: info?.uid ?? '',
-                valueTitle: Chart.getValueTitles(info?.name)[valueIndex] ?? '',
-                value,
-                // Price series are shifted by scrollY, so their last-price line must follow.
-                worldY: this.priceToWorldY(value) + this.scrollY,
-                // Use the color the value is actually drawn with, so the line matches the chart.
-                color: series.getValueChannelColorNumber(valueIndex),
-                dimFactor: series.dimFactor,
-            });
-        }
+        for (const pane of this.panes)
+            result.push(...pane.lastPriceLines);
 
         return result;
     }
@@ -485,19 +503,414 @@ export class Chart extends Gfx.Object3D
     public scrollX: number = 0;
 
     /**
-     * The vertical scroll position of the chart
-     */
-    public scrollY: number = 0;
-
-    /**
      * The target horizontal scroll position of the chart. This can be used for smooth scrolling animations.
      */
     public targetScrollX: number = 0;
 
     /**
-     * The target vertical scroll position of the chart. This can be used for smooth scrolling animations.
+     * The pane the pointer is currently over, or `null` when it is over none of them.
+     *
+     * Vertical scrolling is applied to this pane only, so dragging inside one grid never moves the
+     * others. Horizontal scrolling stays chart-wide, because every grid shares the same bars.
      */
-    public targetScrollY: number = 0;
+    public hoveredPane: ChartPane | null = null;
+
+    /**
+     * Returns the pane that contains the given chart-local position, or `null` when the position
+     * falls into a gap between two panes or outside of the chart.
+     *
+     * `gridY` is used rather than `offsetY`, so a detached pane is found where it is actually
+     * drawn instead of where it would sit in the stack.
+     *
+     * A detached pane is drawn on top of the stack, so it wins wherever it covers the position —
+     * that keeps it scrollable even when it overlaps a grid that is still in the stack, which
+     * happens as soon as it is detached because the remaining panes close the gap it left behind.
+     *
+     * It only covers its own horizontal extent, though, because it can be moved sideways: pointing
+     * at a stacked grid that happens to share the detached pane's vertical band must select that
+     * grid, not the detached pane floating next to it.
+     *
+     * @param localY Chart-local Y of the position.
+     * @param localX Chart-local X of the position. When given, a detached pane is only matched
+     * inside its own horizontal extent.
+     */
+    public getPaneAtY(localY: number, localX?: number): ChartPane | null {
+        // Detached panes are drawn on top, so they are checked first.
+        for (const pane of this.panes) {
+            if (!pane.detached)
+                continue;
+
+            if (localY < pane.gridY || localY > pane.gridY + pane.height)
+                continue;
+
+            if (localX !== undefined) {
+                const box = pane.getBBox();
+
+                if (localX < box.min.x || localX > box.max.x)
+                    continue;
+            }
+
+            return pane;
+        }
+
+        for (const pane of this.panes) {
+            if (pane.detached)
+                continue;
+
+            if (localY < pane.gridY || localY > pane.gridY + pane.height)
+                continue;
+
+            // A stacked pane is centered on the chart, but the canvas around it is empty. When the
+            // X position is given, the pane is only matched inside its own horizontal extent, so
+            // pointing beside a grid does not count as pointing at it.
+            if (localX !== undefined) {
+                const box = pane.getBBox();
+
+                if (localX < box.min.x || localX > box.max.x)
+                    continue;
+            }
+
+            return pane;
+        }
+
+        return null;
+    }
+
+    /**
+     * Highlights one of the panes as the drop target of a dragged indicator, or clears the
+     * highlight when `uuid` is `null`.
+     *
+     * The highlight is a real 3D quad drawn over the pane, so it follows the camera together with
+     * the grid instead of being a flat rectangle on top of the canvas.
+     */
+    public setHighlightedPane(uuid: string | null): void {
+        for (const pane of this.panes)
+            pane.setHighlighted(pane.uuid === uuid);
+    }
+
+    /**
+     * Green horizontal line marking where a detached pane would be re-attached, or `null` when no
+     * drop position is being previewed.
+     */
+    private dropLine: Gfx.Line | null = null;
+
+    /** Material of `dropLine`. */
+    private dropLineMaterial: Gfx.LineBasicMaterial | null = null;
+
+    /** Lazily creates the line that previews where a detached pane would be attached. */
+    private ensureDropLine(): Gfx.Line {
+        if (this.dropLine)
+            return this.dropLine;
+
+        this.dropLineMaterial = new Gfx.LineBasicMaterial({
+            color: 0x4caf50,
+            transparent: true,
+            opacity: 1,
+            depthTest: false,
+            depthWrite: false,
+        });
+
+        this.dropLine = new Gfx.Line(
+            new Gfx.BufferGeometry().setFromPoints([
+                new Gfx.Vector3(0, 0, 0),
+                new Gfx.Vector3(1, 0, 0),
+            ]),
+            this.dropLineMaterial
+        );
+        this.dropLine.renderOrder = 999;
+        this.dropLine.frustumCulled = false;
+        this.dropLine.visible = false;
+
+        this.add(this.dropLine);
+
+        return this.dropLine;
+    }
+
+    /**
+     * Shows the green line that previews where a detached pane would be attached, or hides it when
+     * `y` is `null`.
+     *
+     * @param y Chart-local Y of the line, i.e. the top edge of the pane it would be inserted above.
+     */
+    public setDropLine(y: number | null): void {
+        if (y === null) {
+            if (this.dropLine)
+                this.dropLine.visible = false;
+
+            return;
+        }
+
+        const line = this.ensureDropLine();
+        const halfWidth = this.numInitialBars * (this.barWidth + this.barSpacing) / 2;
+
+        // The geometry runs from x = 0 to x = 1, so it is scaled to the grid's width and shifted
+        // left by half of it — otherwise the line would start in the middle of the grid.
+        line.position.set(-halfWidth, y, 0);
+        line.scale.set(halfWidth * 2, 1, 1);
+        line.visible = true;
+    }
+
+    /**
+     * Outline that follows the cursor while a stacked pane is dragged.
+     *
+     * The pane itself stays in the stack until it is dropped, so this ghost is what shows where it
+     * would end up.
+     */
+    private dragGhost: Gfx.LineLoop | null = null;
+
+    /** Material of `dragGhost`. */
+    private dragGhostMaterial: Gfx.LineBasicMaterial | null = null;
+
+    /**
+     * Shows the ghost outline at the given chart-local position, or hides it when `x` is `null`.
+     *
+     * The position uses the same convention as a pane's grid origin: `x` is the horizontal center
+     * and `y` is the bottom edge. That way the ghost lines up exactly with where the pane will be
+     * placed when it is dropped.
+     *
+     * @param x Chart-local X of the ghost's center, or `null` to hide it.
+     * @param y Chart-local Y of the ghost's bottom edge.
+     */
+    public setDragGhost(x: number | null, y: number = 0): void {
+        if (x === null) {
+            if (this.dragGhost)
+                this.dragGhost.visible = false;
+
+            return;
+        }
+
+        if (!this.dragGhost) {
+            this.dragGhostMaterial = new Gfx.LineBasicMaterial({
+                color: 0x4caf50,
+                transparent: true,
+                opacity: 0.9,
+                depthTest: false,
+                depthWrite: false,
+            });
+
+            this.dragGhost = new Gfx.LineLoop(
+                new Gfx.BufferGeometry().setFromPoints([
+                    new Gfx.Vector3(-0.5, -0.5, 0),
+                    new Gfx.Vector3(0.5, -0.5, 0),
+                    new Gfx.Vector3(0.5, 0.5, 0),
+                    new Gfx.Vector3(-0.5, 0.5, 0),
+                ]),
+                this.dragGhostMaterial
+            );
+            this.dragGhost.renderOrder = 999;
+            this.dragGhost.frustumCulled = false;
+
+            this.add(this.dragGhost);
+        }
+
+        const width = this.numInitialBars * (this.barWidth + this.barSpacing);
+
+        // `x` is the center and `y` the bottom edge, matching a pane's grid origin.
+        this.dragGhost.position.set(x, y + this.fixedChartHeight / 2, 0);
+        this.dragGhost.scale.set(width, this.fixedChartHeight, 1);
+        this.dragGhost.visible = true;
+    }
+
+    /**
+     * Returns the index a detached pane would be inserted at when dropped at the given chart-local
+     * position, or `null` when the position is too far from the stack to attach.
+     *
+     * The stack is the list of panes that are still attached, topmost first. Dropping above the
+     * first one inserts at 0, dropping below the last one appends.
+     *
+     * Both axes are checked: a pane dragged sideways out of the stack must stay detached, even
+     * when its vertical position still lines up with a gap between two grids.
+     *
+     * @param localX Chart-local X of the cursor.
+     * @param localY Chart-local Y of the cursor.
+     * @param tolerance Maximum distance from the stack, in world units, that still attaches.
+     */
+    public getAttachIndexAt(localX: number, localY: number, tolerance: number = 0.25): number | null {
+        const stacked = this.panes.filter(pane => !pane.detached);
+
+        if (stacked.length === 0)
+            return 0;
+
+        const halfWidth = this.numInitialBars * (this.barWidth + this.barSpacing) / 2;
+
+        // Dragged sideways out of the stack, so the pane stays detached.
+        if (localX < -halfWidth - tolerance || localX > halfWidth + tolerance)
+            return null;
+
+        const top = stacked[0].offsetY + stacked[0].height;
+        const bottom = stacked[stacked.length - 1].offsetY;
+
+        if (localY > top + tolerance || localY < bottom - tolerance)
+            return null;
+
+        // The insertion index is the first pane whose middle is below the cursor.
+        for (let i = 0; i < stacked.length; i++) {
+            const middle = stacked[i].offsetY + stacked[i].height / 2;
+
+            if (localY > middle)
+                return i;
+        }
+
+        return stacked.length;
+    }
+
+    /**
+     * Returns the chart-local Y of the line that previews attaching a pane at `index`.
+     */
+    public getAttachLineY(index: number): number {
+        const stacked = this.panes.filter(pane => !pane.detached);
+
+        if (stacked.length === 0)
+            return 0;
+
+        if (index <= 0)
+            return stacked[0].offsetY + stacked[0].height + this.paneGap / 2;
+
+        if (index >= stacked.length)
+            return stacked[stacked.length - 1].offsetY - this.paneGap / 2;
+
+        return stacked[index].offsetY + stacked[index].height + this.paneGap / 2;
+    }
+
+    /**
+     * Resolves where an indicator dragged over the chart would be dropped.
+     *
+     * Returns `null` when the position is outside the chart, `{ kind: 'insert', index }` when it
+     * falls into the zone around a pane boundary (above the first grid, between two grids, or
+     * below the last one), and `{ kind: 'pane', pane }` when it is inside a grid.
+     *
+     * @param localX Chart-local X of the cursor.
+     * @param localY Chart-local Y of the cursor.
+     */
+    public getIndicatorDropTargetAt(localX: number, localY: number): ChartIndicatorDropTarget | null {
+        const stacked = this.panes.filter(pane => !pane.detached);
+
+        if (stacked.length === 0)
+            return null;
+
+        // A detached pane sits wherever the user put it, so it is resolved from its own box before
+        // the stack is considered — otherwise a pane dragged above the stack would be shadowed by
+        // the "insert above the topmost grid" zone.
+        for (const pane of this.panes) {
+            if (!pane.detached)
+                continue;
+
+            const box = pane.getBBox();
+
+            if (localX >= box.min.x && localX <= box.max.x && localY >= box.min.y && localY <= box.max.y)
+                return { kind: 'pane', pane };
+        }
+
+        const halfWidth = this.numInitialBars * (this.barWidth + this.barSpacing) / 2;
+
+        if (localX < -halfWidth || localX > halfWidth)
+            return null;
+
+        // The insert zones are checked before the grids, so the gap between two grids always
+        // creates a new grid instead of being swallowed by the grid above or below it.
+        const insertIndex = this.getIndicatorInsertIndexAt(localY);
+
+        if (insertIndex !== null)
+            return { kind: 'insert', index: insertIndex };
+
+        for (const pane of stacked) {
+            if (localY < pane.offsetY || localY > pane.offsetY + pane.height)
+                continue;
+
+            return { kind: 'pane', pane };
+        }
+
+        return null;
+    }
+
+    /**
+     * Returns the stack index at which a new grid would be inserted when an indicator is dropped
+     * at the given chart-local Y, or `null` when the position is inside a grid.
+     *
+     * The zone between two grids is the whole `paneGap` plus `indicatorInsertBand` on both sides,
+     * so the gap is easy to hit without stealing a noticeable part of the grids. Above the topmost
+     * grid and below the bottom-most one the zone is `indicatorInsertEdge` tall, which is where the
+     * title strip and the time labels are drawn.
+     *
+     * @param localY Chart-local Y of the cursor.
+     */
+    public getIndicatorInsertIndexAt(localY: number): number | null {
+        const stacked = this.panes.filter(pane => !pane.detached);
+
+        if (stacked.length === 0)
+            return 0;
+
+        const band = this.indicatorInsertBand;
+        const edge = this.indicatorInsertEdge;
+        const top = stacked[0].offsetY + stacked[0].height;
+
+        // Above the topmost grid, i.e. on its title strip or higher.
+        if (localY >= top - edge)
+            return 0;
+
+        const bottom = stacked[stacked.length - 1].offsetY;
+
+        // Below the bottom-most grid, i.e. on its time labels or lower.
+        if (localY <= bottom + edge)
+            return stacked.length;
+
+        // Between two grids: the gap spans `offsetY - paneGap .. offsetY` of the upper grid.
+        for (let i = 0; i < stacked.length - 1; i++) {
+            const gapTop = stacked[i].offsetY;
+            const gapBottom = gapTop - this.paneGap;
+
+            if (localY <= gapTop + band && localY >= gapBottom - band)
+                return i + 1;
+        }
+
+        return null;
+    }
+
+    /**
+     * Re-attaches a pane at the given index of the stack.
+     *
+     * Works for a detached pane and for a stacked one that is being reordered.
+     *
+     * @param pane The pane to attach.
+     * @param index Position in the stack, 0 = topmost.
+     */
+    public attachPaneAt(pane: ChartPane, index: number): void {
+        pane.attach();
+
+        // Move the pane to its new position in the list, so the stack order matches the drop.
+        const current = this.panes.indexOf(pane);
+
+        if (current >= 0)
+            this.panes.splice(current, 1);
+
+        const stacked = this.panes.filter(candidate => !candidate.detached);
+        const target = stacked[index] ?? null;
+        const insertAt = target ? this.panes.indexOf(target) : this.panes.length;
+
+        this.panes.splice(insertAt, 0, pane);
+
+        this.layoutPanes();
+        this.assignSeriesToPanes();
+        this.refreshSeriesData();
+
+        // The stack order changed, so the app has to persist it.
+        this.onPanesReordered?.();
+    }
+
+    /**
+     * Outlines the pane the given indicator is drawn in, or clears every outline when `uid` is
+     * `null`.
+     *
+     * Used while the user hovers an indicator in the configuration panel, so it is obvious which
+     * grid the indicator belongs to. The outline is a real 3D object, so it follows the camera
+     * together with the grid.
+     */
+    public setOutlinedIndicator(uid: string | null): void {
+        const pane = uid ? this.getPaneForIndicator(uid) : null;
+
+        for (const candidate of this.panes)
+            candidate.setOutlined(candidate === pane);
+    }
 
     /**
      * Indicates whether the bounding box of the chart needs to be recalculated.
@@ -615,8 +1028,9 @@ export class Chart extends Gfx.Object3D
 
         // The visible window changed size, so the scroll offset has to be recomputed to put the
         // same bar back under the anchor. Snapping avoids a visible slide while the smooth
-        // scroll interpolation catches up.
-        this.scrollTo((anchorBar - anchor * this.numBarsVisible) * this.worldPerBar, this.targetScrollY, true);
+        // scroll interpolation catches up. Zooming is horizontal only, so the vertical scroll of
+        // the panes is left untouched.
+        this.scrollTo((anchorBar - anchor * this.numBarsVisible) * this.worldPerBar, undefined, true);
     }
 
     private _domBarHover: HTMLElement = document.createElement('div');
@@ -693,85 +1107,106 @@ export class Chart extends Gfx.Object3D
     }
 
     /**
-     * Vertical guide marking the hovered bar column across the whole chart.
+     * Vertical guides marking the hovered bar column, one per pane.
      *
      * Candlestick series highlight the hovered bar through its own color, but line series have no
-     * per-bar geometry, so a single chart-wide guide is what makes the hovered column visible for
-     * every indicator at once.
+     * per-bar geometry, so a guide is what makes the hovered column visible for every indicator.
+     *
+     * A guide is drawn per pane rather than once for the whole chart: a detached pane sits at its
+     * own X (`detachedX`) and Y (`gridY`), so a single chart-wide line would only ever cover the
+     * stacked panes or the detached one, never both.
      */
-    private hoverColumnMesh: Gfx.Line | null = null;
+    private hoverColumnMeshes: Map<ChartPane, Gfx.Line> = new Map();
 
-    /** Material of `hoverColumnMesh`. */
+    /** Material shared by every hovered-column guide. */
     private hoverColumnMaterial: Gfx.LineBasicMaterial | null = null;
 
-    /** Lazily creates the vertical guide used to mark the hovered bar column. */
-    private ensureHoverColumn(): void {
-        if (this.hoverColumnMesh)
-            return;
+    /** Lazily creates the vertical guide used to mark the hovered bar column in the given pane. */
+    private ensureHoverColumn(pane: ChartPane): Gfx.Line {
+        const existing = this.hoverColumnMeshes.get(pane);
+
+        if (existing)
+            return existing;
+
+        if (!this.hoverColumnMaterial) {
+            this.hoverColumnMaterial = new Gfx.LineBasicMaterial({
+                color: 0xffffff,
+                transparent: true,
+                opacity: 0.35,
+                depthTest: false,
+                depthWrite: false,
+            });
+        }
 
         const geometry = new Gfx.BufferGeometry().setFromPoints([
             new Gfx.Vector3(0, 0, 0),
             new Gfx.Vector3(0, 1, 0),
         ]);
 
-        this.hoverColumnMaterial = new Gfx.LineBasicMaterial({
-            color: 0xffffff,
-            transparent: true,
-            opacity: 0.35,
-            depthTest: false,
-            depthWrite: false,
-        });
+        const mesh = new Gfx.Line(geometry, this.hoverColumnMaterial);
+        mesh.visible = false;
+        mesh.renderOrder = 997;
 
-        this.hoverColumnMesh = new Gfx.Line(geometry, this.hoverColumnMaterial);
-        this.hoverColumnMesh.visible = false;
-        this.hoverColumnMesh.renderOrder = 997;
+        this.add(mesh);
+        this.hoverColumnMeshes.set(pane, mesh);
 
-        this.add(this.hoverColumnMesh);
+        return mesh;
     }
 
     /**
-     * Positions and shows/hides the hovered-column guide.
+     * Positions and shows/hides the hovered-column guides.
      *
-     * The guide spans the chart's full height and is placed at the hovered bar's X position, which
-     * is the same for every series because they all share the chart's bar layout.
+     * Every pane gets its own guide, placed at the hovered bar's X position within that pane and
+     * spanning only that pane's height. The X is the same for every series of a pane because they
+     * all share the chart's bar layout, but a detached pane is offset horizontally, so the guide
+     * follows the pane's own series offset.
      */
     private updateHoverColumn(): void {
-        if (this.hoveredBarIndex < 0) {
-            if (this.hoverColumnMesh)
-                this.hoverColumnMesh.visible = false;
+        // Hide every guide first; the ones that still apply are shown again below.
+        for (const mesh of this.hoverColumnMeshes.values())
+            mesh.visible = false;
+
+        if (this.hoveredBarIndex < 0)
             return;
+
+        for (const pane of this.panes) {
+            // Any series of the pane that covers the hovered bar can supply its X position. Series
+            // that start later (e.g. an MA) simply have no values there, so the first one that
+            // does is used.
+            let posX: number | null = null;
+            let offsetX = 0;
+
+            for (const series of pane.series) {
+                const bar = series.bars[this.hoveredBarIndex];
+
+                if (!bar || bar.values.length === 0)
+                    continue;
+
+                posX = bar.posX;
+                offsetX = series.position.x;
+                break;
+            }
+
+            // An empty grid has no series to take the position from, so it is derived from the
+            // chart's own bar layout instead. This keeps the guide visible on grids that have no
+            // indicators attached yet.
+            if (posX === null) {
+                const paneOffsetX = pane.detached ? pane.detachedX : 0;
+                const shiftedPositionX = this.scrollX % this.worldPerBar;
+
+                posX = (this.hoveredBarIndex + 1) * (this.barWidth + this.barSpacing) * this.zoom;
+                offsetX = -this.baseChartWidth / 2 - shiftedPositionX + paneOffsetX;
+            }
+
+            const mesh = this.ensureHoverColumn(pane);
+
+            // `bar.posX` is series-local, so the series' own offset (which carries the horizontal
+            // scroll and the pane's detached X) has to be added to place the guide in chart space.
+            // The guide spans only this pane, so it starts at the pane's bottom edge.
+            mesh.position.set(offsetX + posX, pane.gridY, 0);
+            mesh.scale.set(1, pane.height, 1);
+            mesh.visible = true;
         }
-
-        // Every series shares the chart's bar layout, so any series that covers the hovered bar
-        // can supply its X position. Series that start later (e.g. an MA) simply have no values
-        // there, so the first one that does is used.
-        let posX: number | null = null;
-        let offsetX = 0;
-
-        for (const series of this.series) {
-            const bar = series.bars[this.hoveredBarIndex];
-
-            if (!bar || bar.values.length === 0)
-                continue;
-
-            posX = bar.posX;
-            offsetX = series.position.x;
-            break;
-        }
-
-        if (posX === null) {
-            if (this.hoverColumnMesh)
-                this.hoverColumnMesh.visible = false;
-            return;
-        }
-
-        this.ensureHoverColumn();
-
-        // `bar.posX` is series-local, so the series' own offset (which carries the horizontal
-        // scroll) has to be added to place the guide in chart space.
-        this.hoverColumnMesh!.position.set(offsetX + posX, 0, 0);
-        this.hoverColumnMesh!.scale.set(1, this.chartHeight, 1);
-        this.hoverColumnMesh!.visible = true;
     }
 
     /**
@@ -937,7 +1372,233 @@ export class Chart extends Gfx.Object3D
         this.barWidth = barWidth;
         this.barSpacing = barSpacing;
 
-        this.add(this.grid);
+        // Every chart starts with a single pane, which holds the price indicators. It stays the
+        // price pane for the chart's whole life, even when the panes are reordered or detached.
+        this.pricePane = this.addPane(crypto.randomUUID());
+    }
+
+    /**
+     * Called after a pane was added through the chart's own "Add grid" button.
+     *
+     * The chart only knows about its Three.js panes, so the app uses this to persist the new grid
+     * in the roaming state.
+     */
+    public onPaneAdded?: (uuid: string) => void;
+
+    /**
+     * Called after a pane was removed through the chart's own close button.
+     *
+     * The chart only knows about its Three.js panes, so the app uses this to drop the grid from
+     * the roaming state.
+     */
+    public onPaneRemoved?: (uuid: string) => void;
+
+    /**
+     * Called after the panes were reordered by dragging their title strips.
+     *
+     * The chart only knows about its Three.js panes, so the app uses this to persist the new
+     * stack order in the roaming state.
+     */
+    public onPanesReordered?: () => void;
+
+    /**
+     * Creates a new pane and adds its grid to the chart.
+     *
+     * @param uuid Persistent identifier of the pane.
+     * @returns The created pane.
+     */
+    public addPane(uuid: string): ChartPane {
+        const pane = new ChartPane(this, uuid);
+
+        this.panes.push(pane);
+        this.add(pane.grid);
+
+        this.layoutPanes();
+
+        return pane;
+    }
+
+    /**
+     * Removes a pane and moves its series back to the price pane.
+     *
+     * Any grid can be removed, but a chart always needs at least one, so the last remaining grid
+     * cannot be removed. When the price pane itself is removed, another grid takes over its role.
+     *
+     * @param uuid Persistent identifier of the pane to remove.
+     * @returns True when the pane was removed, false when it does not exist or is the last grid.
+     */
+    public removePane(uuid: string): boolean {
+        const pane = this.panes.find(candidate => candidate.uuid === uuid);
+
+        // A chart always needs at least one grid.
+        if (!pane || this.panes.length <= 1)
+            return false;
+
+        const index = this.panes.indexOf(pane);
+        const wasPricePane = pane === this.pricePane;
+
+        this.panes.splice(index, 1);
+
+        // The pointer cannot be over a pane that no longer exists.
+        if (this.hoveredPane === pane)
+            this.hoveredPane = null;
+
+        this.remove(pane.grid);
+        pane.dispose();
+
+        // The pane's hovered-column guide is owned by the chart, so it has to be dropped here.
+        const hoverColumn = this.hoverColumnMeshes.get(pane);
+
+        if (hoverColumn) {
+            this.remove(hoverColumn);
+            hoverColumn.geometry.dispose();
+            this.hoverColumnMeshes.delete(pane);
+        }
+
+        // Series of the removed pane fall back to the price pane instead of disappearing.
+        for (const series of pane.series) {
+            const uid = series.data?.indicator_info?.uid;
+
+            if (uid)
+                delete this.paneAssignments[uid];
+        }
+
+        // The price pane can be removed too, so another grid takes over its role. The remaining
+        // panes still hold their series here, so the one with price indicators is preferred.
+        if (wasPricePane)
+            this.pricePane = this.pickPricePane();
+
+        this.layoutPanes();
+        this.assignSeriesToPanes();
+        this.recalculatePaneWindows();
+        this.refreshSeriesData();
+
+        return true;
+    }
+
+    /**
+     * Returns the pane that should take over the price axis.
+     *
+     * A grid that already holds price indicators is preferred, so the price window keeps its
+     * scale; otherwise the first remaining grid is used.
+     */
+    private pickPricePane(): ChartPane {
+        for (const pane of this.panes) {
+            if (pane.series.some(series => series.isPriceSeries))
+                return pane;
+        }
+
+        return this.panes[0];
+    }
+
+    /**
+     * Indicator UUID to pane UUID assignments.
+     *
+     * An indicator without an entry is drawn in the price pane, which is what a chart saved
+     * before panes existed expects.
+     */
+    public paneAssignments: Record<string, string> = {};
+
+    /**
+     * Sets which pane each indicator is drawn in.
+     *
+     * @param assignments Indicator UUID to pane UUID map.
+     */
+    public setPaneAssignments(assignments: Record<string, string>): void {
+        this.paneAssignments = { ...assignments };
+
+        this.assignSeriesToPanes();
+        this.recalculatePaneWindows();
+        this.refreshSeriesData();
+    }
+
+    /**
+     * Returns the pane the given indicator is drawn in, falling back to the price pane.
+     *
+     * The fallback is the price pane rather than `panes[0]`, because the panes can be reordered
+     * and detached — an indicator without an explicit assignment must stay on the price grid no
+     * matter where that grid currently sits in the stack.
+     */
+    public getPaneForIndicator(uid: string | undefined): ChartPane {
+        const paneUuid = uid ? this.paneAssignments[uid] : undefined;
+        const pane = paneUuid ? this.panes.find(candidate => candidate.uuid === paneUuid) : undefined;
+
+        return pane ?? this.pricePane;
+    }
+
+    /**
+     * Distributes the chart's series over the panes according to `paneAssignments`.
+     */
+    private assignSeriesToPanes(): void {
+        for (const pane of this.panes)
+            pane.series = [];
+
+        for (const series of this.series) {
+            const pane = this.getPaneForIndicator(series.data?.indicator_info?.uid);
+
+            series.pane = pane;
+            pane.series.push(series);
+        }
+
+        // The panes list their indicators above their top-left corner, so the labels have to
+        // follow the new distribution.
+        for (const pane of this.panes)
+            pane.refreshTitle();
+    }
+
+    /**
+     * Recomputes the value window of every pane from the data of its series.
+     */
+    private recalculatePaneWindows(): void {
+        for (const pane of this.panes)
+            pane.recalculateValueWindow();
+    }
+
+    /**
+     * Lays the panes out vertically, topmost first.
+     *
+     * Every pane has the same height, and adjacent panes are separated by `paneGap`, so the chart's
+     * total height is `panes.length * height + (panes.length - 1) * gap`. The panes are stacked
+     * from the top of the chart downwards, and the bottom-most one is the one that shows the time
+     * labels.
+     *
+     * Detached panes are skipped: they keep the position the user dragged them to, and the
+     * remaining panes close the gap they left behind.
+     */
+    public layoutPanes(): void {
+        const height = this.fixedChartHeight;
+        const gap = this.paneGap;
+        const stacked = this.panes.filter(pane => !pane.detached);
+        const totalHeight = stacked.length * height + Math.max(0, stacked.length - 1) * gap;
+
+        for (let i = 0; i < stacked.length; i++) {
+            const pane = stacked[i];
+
+            pane.index = i;
+            pane.height = height;
+            pane.maxHorizontalLines = this.maxHorizontalLines;
+            // Pane 0 is the topmost one, so its bottom edge sits at the top of the chart.
+            pane.offsetY = totalHeight - (i + 1) * height - i * gap;
+            pane.isLast = i === stacked.length - 1;
+
+            pane.grid.position.set(0, pane.offsetY, 0);
+            pane.layoutControls();
+        }
+
+        // Detached panes keep their own position, but still need their controls laid out.
+        for (const pane of this.panes) {
+            if (!pane.detached)
+                continue;
+
+            pane.height = height;
+            pane.maxHorizontalLines = this.maxHorizontalLines;
+            pane.isLast = false;
+
+            pane.grid.position.set(pane.detachedX, pane.detachedY, 0);
+            pane.layoutControls();
+        }
+
+        this.invalidatedBBox = true;
     }
 
     /**
@@ -979,17 +1640,12 @@ export class Chart extends Gfx.Object3D
         // windowed or laid out.
         this.buildTimeline(timeframe);
 
-        // The price window is only ever computed here — scrolling does not change it.
-        this.calculatePriceWindow();
-
         if (this.data) {
             for (let i = 0; i < this.data.length; i++) {
                 if (this.series.length <= i)
                     this.addSeries();
 
                 this.series[i].setData(this.data[i]);
-                
-                this.series[i].updateGraphics();
             }
 
             // Dropping series that no longer have data, e.g. after an indicator was removed or
@@ -1003,7 +1659,16 @@ export class Chart extends Gfx.Object3D
             while (this.series.length > 0)
                 this.removeSeries(this.series[this.series.length - 1]);
         }
-        
+
+        // The panes are laid out before the value windows are computed, because a pane's window
+        // depends on its height, and the series are distributed over the panes before either.
+        this.layoutPanes();
+        this.assignSeriesToPanes();
+        this.recalculatePaneWindows();
+
+        for (const series of this.series)
+            series.updateGraphics();
+
         //this.scrollTo(0, 0); // Refresh the chart to reflect the new data.
         this.onDataSet?.();
     }
@@ -1097,7 +1762,7 @@ export class Chart extends Gfx.Object3D
      * The guess is based on the price magnitude, which is what distinguishes the usual forex
      * quoting conventions: 1.09580 (5 digits), 151.234 (3 digits).
      */
-    private static inferPriceDigits(maxAbsPrice: number): number {
+    public static inferPriceDigits(maxAbsPrice: number): number {
         if (!Number.isFinite(maxAbsPrice) || maxAbsPrice <= 0)
             return 5;
 
@@ -1114,104 +1779,10 @@ export class Chart extends Gfx.Object3D
     }
 
     /**
-     * Computes the initial price window of the chart from the price indicators in the data.
-     *
-     * The window always spans exactly `maxHorizontalLines` steps, so every horizontal line has the
-     * same price difference to its neighbours. The step is derived from the price range divided by
-     * the number of lines and then rounded up to the symbol's precision, which is taken from the
-     * first price indicator (a chart only ever displays a single symbol).
-     *
-     * Only price indicators (`IDATA_RANGE_PRICE`, `IDATA_RANGE_PRICE_DIFF`,
-     * `IDATA_RANGE_PRICE_ON_SIGNAL`) contribute to the window — every other indicator is drawn on
-     * a fixed 0..100 scale and must not influence the price axis.
-     *
-     * This is only called from `setData()` — scrolling vertically reveals prices outside of this
-     * initial window without changing it.
-     */
-    private calculatePriceWindow(): void {
-        this.hasPriceIndicator = false;
-        this.priceMin = 0;
-        this.priceMax = 100;
-        this.priceStep = 0;
-
-        if (!this.data)
-            return;
-
-        let min: number | null = null;
-        let max: number | null = null;
-        let reportedDigits: number | null = null;
-
-        for (const seriesData of this.data) {
-            const info = seriesData.indicator_info;
-
-            if (!Chart.isPriceValueRange(info?.value_range))
-                continue;
-
-            // The first price indicator defines the precision of every price on the chart.
-            if (reportedDigits === null && Number.isInteger(info.symbol_digits) && info.symbol_digits > 0)
-                reportedDigits = info.symbol_digits;
-
-            for (const entry of seriesData.values) {
-                for (const value of Chart.entryValues(entry)) {
-                    if (!Number.isFinite(value))
-                        continue;
-
-                    if (min === null || value < min)
-                        min = value;
-
-                    if (max === null || value > max)
-                        max = value;
-                }
-            }
-        }
-
-        if (min === null || max === null)
-            return;
-
-        this.hasPriceIndicator = true;
-
-        // Fall back to a magnitude-based guess when the indicator reports no usable precision.
-        const digits = reportedDigits ?? Chart.inferPriceDigits(Math.max(Math.abs(min), Math.abs(max)));
-
-        this.priceDigits = digits;
-
-        // All arithmetic is done in integer points (1 point = 10^-digits) to avoid float noise.
-        const unit = Math.pow(10, digits);
-        const numLines = this.maxHorizontalLines;
-
-        const upperPts = Math.ceil(max * unit - 1e-6);
-        const lowerPts = Math.floor(min * unit + 1e-6);
-
-        // Lines are anchored at the whole-unit price below the data (e.g. 1.00000), so steps such as
-        // 15 points give 1.00015, 1.00030, ...
-        const anchorPts = Math.floor(lowerPts / unit) * unit;
-
-        const diffPts = Math.max(upperPts - lowerPts, numLines);
-
-        let step = 1;
-        let alignedLowerPts = lowerPts;
-
-        // Smallest human-friendly step that keeps the whole data range inside the window.
-        for (const candidate of Chart.niceStepsInPoints(Math.ceil(diffPts / numLines))) {
-            const lowerAligned = anchorPts + Math.floor((lowerPts - anchorPts) / candidate) * candidate;
-
-            step = candidate;
-            alignedLowerPts = lowerAligned;
-
-            if (lowerAligned + candidate * numLines >= upperPts)
-                break;
-        }
-
-        this.priceStep = step / unit;
-        this.priceMin = alignedLowerPts / unit;
-        this.priceMax = (alignedLowerPts + step * numLines) / unit;
-    }
-
-    /**
      * Yields integer step sizes (in points) that read well as price differences: 1, 2, 5, 10, 15,
      * 20, 25, 50, 100, 150, ... — never smaller than `minPoints`.
      */
-    private static *niceStepsInPoints(minPoints: number): Generator<number> {
+    public static *niceStepsInPoints(minPoints: number): Generator<number> {
         const mantissas = [1, 1.5, 2, 2.5, 5];
 
         for (let power = 1; power < 1e15; power *= 10) {
@@ -1227,7 +1798,7 @@ export class Chart extends Gfx.Object3D
     /**
      * Pushes the current data window (starting at barsStartIndex) to every series.
      */
-    private refreshSeriesData(): void {
+    public refreshSeriesData(): void {
         for (let i = 0; i < this.series.length; i++) {
             this.series[i].setIndex(i);
             this.series[i].updateGraphics();
@@ -1249,6 +1820,9 @@ export class Chart extends Gfx.Object3D
 
         this.series.splice(index, 1);
         this.remove(series);
+
+        // The series may have been the last one of its pane, so the panes have to be re-synced.
+        this.assignSeriesToPanes();
     }
     
     /**
@@ -1601,8 +2175,9 @@ export class Chart extends Gfx.Object3D
     }
 
     /**
-     * Gets the bounding box of the chart. The vertical extent is fixed (see `fixedChartHeight`) and
-     * no longer derived from the data — indicator values are mapped into it instead.
+     * Gets the bounding box of the chart. The vertical extent covers every pane, including the
+     * ones that were dragged out of the stack, and never depends on the data — indicator values
+     * are mapped into their pane instead.
      *
      * The chart is flat (2D): it has no depth, so the box spans z = 0 only.
      * 
@@ -1625,6 +2200,18 @@ export class Chart extends Gfx.Object3D
         bbox.expandByPoint(new Gfx.Vector3(-chartWidth / 2, 0, 0));
         bbox.expandByPoint(new Gfx.Vector3( chartWidth / 2, 0, 0));
 
+        // A detached pane can sit anywhere, so the box has to grow to cover it — otherwise the
+        // camera framing and the pane hit-testing would ignore it.
+        for (const pane of this.panes) {
+            if (!pane.detached)
+                continue;
+
+            const paneBox = pane.getBBox();
+
+            bbox.expandByPoint(new Gfx.Vector3(paneBox.min.x, paneBox.min.y, 0));
+            bbox.expandByPoint(new Gfx.Vector3(paneBox.max.x, paneBox.max.y, 0));
+        }
+
         this.bbox = bbox;
         this.invalidatedBBox = false;
 
@@ -1635,19 +2222,46 @@ export class Chart extends Gfx.Object3D
      * Scrolls the chart to the specified position.
      * 
      * @param x The target horizontal scroll position.
-     * @param y The target vertical scroll position.
+     * @param y The target vertical scroll position of the pane being scrolled, or `undefined` to
+     * leave the vertical scroll untouched.
      * @param snap When true the current scroll position jumps to the target immediately instead of
      * being interpolated towards it. Used by zooming, where a lagging scroll would make the chart
      * slide after the zoom has already been applied.
+     * @param pane The pane to scroll vertically. When omitted the pane is resolved from the pointer
+     * (see `getVerticalScrollPane()`); pass `null` to leave the vertical scroll untouched. A drag
+     * passes the pane it started in, so the target cannot change while the pointer moves.
      */
-    public scrollTo(x: number, y: number = 0, snap: boolean = false): void {
+    public scrollTo(x: number, y?: number, snap: boolean = false, pane?: ChartPane | null): void {
         this.targetScrollX = Math.max(0, Math.min(x, this.getMaxScrollX()));
-        this.targetScrollY = y;
 
-        if (snap) {
+        if (snap)
             this.scrollX = this.targetScrollX;
-            this.scrollY = this.targetScrollY;
-        }
+
+        if (y === undefined)
+            return;
+
+        // Vertical scrolling belongs to a single pane, so it is applied to the hovered one.
+        const target = pane === undefined ? this.getVerticalScrollPane() : pane;
+
+        target?.scrollTo(y, snap);
+    }
+
+    /**
+     * Returns the pane vertical scrolling should be applied to, or `null` when there is none.
+     *
+     * The hovered pane wins, so dragging inside one grid never moves the others. When the pointer
+     * is not over any grid (e.g. in the gap between two of them) the price pane is used, but only
+     * while it is still part of the stack: a detached pane must never scroll just because the
+     * pointer happened to be outside of every grid.
+     */
+    public getVerticalScrollPane(): ChartPane | null {
+        if (this.hoveredPane)
+            return this.hoveredPane;
+
+        if (!this.pricePane.detached)
+            return this.pricePane;
+
+        return this.panes.find(pane => !pane.detached) ?? null;
     }
 
     private static readonly TRAILING_BARS = 2;
@@ -1665,32 +2279,34 @@ export class Chart extends Gfx.Object3D
      * Scrolls the chart by the specified offset.
      * 
      * @param x The horizontal scroll offset.
-     * @param y The vertical scroll offset.
+     * @param y The vertical scroll offset of the pane being scrolled, or `undefined` to leave the
+     * vertical scroll untouched.
      */
-    public scrollBy(x: number, y: number = 0): void {
-        this.scrollTo(this.targetScrollX + x, this.targetScrollY + y);
+    public scrollBy(x: number, y?: number): void {
+        const pane = this.getVerticalScrollPane();
+
+        this.scrollTo(this.targetScrollX + x, y === undefined ? undefined : (pane?.targetScrollY ?? 0) + y);
     }
 
     /**
      * Called per frame to update the scroll position of the chart.
      */
     public updateScroll(): void {
-
-        //if (Math.abs(this.targetScrollX - this.scrollX) < 0.001 && Math.abs(this.targetScrollY - this.scrollY) < 0.001)
-        //    return;
-
         const maxScrollX = this.getMaxScrollX();
         this.targetScrollX = Math.max(0, Math.min(this.targetScrollX, maxScrollX));
-
-        // Without a price indicator there is no price axis to scroll through, so the chart stays put.
-        if (!this.hasPriceIndicator)
-            this.targetScrollY = 0;
 
         // Slowly interpolate the scroll position towards the target to create smooth scrolling.
         this.scrollX += (this.targetScrollX - this.scrollX) * 0.1;
         this.scrollX = Math.max(0, Math.min(this.scrollX, maxScrollX));
-        // this.scrollY += (this.targetScrollY - this.scrollY) * 0.01;
-        this.scrollY = this.targetScrollY;
+
+        // Every pane scrolls vertically on its own, so a pane that cannot scroll (a range pane)
+        // simply stays put instead of following the price pane.
+        for (const pane of this.panes) {
+            if (!pane.canScrollVertically)
+                pane.targetScrollY = 0;
+
+            pane.scrollY = pane.targetScrollY;
+        }
 
         // Calculating index of the bar that should be displayed on the left side of the chart. We take into consideration zoom level.
         let barIndex = Math.floor(this.scrollX / this.worldPerBar);
@@ -1700,10 +2316,19 @@ export class Chart extends Gfx.Object3D
         let shiftedPositionX = this.scrollX % this.worldPerBar;
 
         for (const series of this.series) {
-            series.position.x = -this.chartWidth / 2 - shiftedPositionX;
-            // Only price series follow the vertical scroll — non-price indicators (e.g. 0..100)
-            // keep a static vertical position so they never leave the chart.
-            series.position.y = series.isPriceSeries ? this.targetScrollY : 0;
+            // A detached pane can be moved horizontally as well, so its series follow the pane's
+            // own X offset. A stacked pane has no offset, so the series stay aligned with the
+            // chart's bar grid.
+            const paneOffsetX = series.pane?.detached ? series.pane.detachedX : 0;
+
+            // The bar grid is always centered on the chart's own width. `chartWidth` comes from the
+            // bounding box, which grows to cover detached panes, so it must not be used here —
+            // doing so shifted the series by half of the detached pane's offset as well.
+            series.position.x = -this.baseChartWidth / 2 - shiftedPositionX + paneOffsetX;
+            // Every series is offset by its pane's current vertical position and its pane's own
+            // vertical scroll, so the panes stack up, scroll independently, and follow a pane that
+            // was dragged out of the stack.
+            series.position.y = (series.pane?.gridY ?? 0) + (series.pane?.scrollY ?? 0);
         }
 
         // The hovered-column guide is positioned from the series offset, so it has to follow the

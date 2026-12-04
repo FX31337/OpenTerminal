@@ -3,6 +3,7 @@ import { Known }                   from "@shared/api/Known";
 import type { RendererRenderPass } from "../RendererRenderPass";
 import * as Gfx from 'three';
 import { isUiBlockingInput } from "../isUiBlockingInput";
+import { ChartObjectManipulator } from "./chart/ChartObjectManipulator";
 
 // Options for the CameraMovement plugin.
 export interface CameraMovementOptions {
@@ -16,7 +17,10 @@ export interface CameraMovementOptions {
 /**
  * CameraMovement plugin allows for camera movement and rotation using keyboard and mouse input.
  * - W/A/S/D keys for forward/left/backward/right movement.
- * - Alt + Left Mouse Button for orbit-style rotation.
+ * - Left Mouse Button drag over empty canvas for orbit-style rotation. When the pointer is over a
+ *   grid the left button scrolls that grid instead (see `ChartObjectManipulator`).
+ * - Alt + Left Mouse Button for orbit-style rotation anywhere.
+ * - Right Mouse Button for orbit-style rotation.
  * - Middle Mouse Button for panning in world-aligned X/Y axes.
  * - Alt + Both Mouse Buttons for orbit-style panning in camera local space.
  * - Mouse Wheel for zooming in/out.
@@ -172,7 +176,12 @@ export class CameraMovement extends RendererPlugin<CameraMovementOptions>
         if (e.altKey)
             this.isAltPressed = true;
 
-        if (e.altKey && e.button === 0 || e.button === 2) {
+        // The left button rotates the camera only when the pointer is not over the chart: over a
+        // grid the same button scrolls that grid, and over a grid's title strip it drags the grid,
+        // which `ChartObjectManipulator` handles.
+        const overGrid = e.button === 0 && !e.altKey && this.isPointerOverChart(e);
+
+        if (e.altKey && e.button === 0 || e.button === 2 || (e.button === 0 && !overGrid)) {
             this.isDragging = true;
             this.lastMouseX = e.clientX;
             this.lastMouseY = e.clientY;
@@ -184,6 +193,47 @@ export class CameraMovement extends RendererPlugin<CameraMovementOptions>
             this.lastMouseY = e.clientY;
             e.preventDefault();
         }
+    }
+
+    /**
+     * Returns whether the pointer of the given event is over a part of the chart that owns the
+     * left mouse button: a grid, a grid's title strip or a 3D button.
+     *
+     * The chart manipulator owns the hit-testing, so it is asked instead of duplicating the pane
+     * geometry here. When the plugin is missing (e.g. a scene without a chart) the pointer is
+     * treated as being over empty canvas, so the camera stays rotatable.
+     */
+    private isPointerOverChart(e: MouseEvent): boolean {
+        const manipulator = this.rendererPass.tryGetPlugin(ChartObjectManipulator);
+
+        return manipulator ? manipulator.isPointerOverChartAt(e.clientX, e.clientY) : false;
+    }
+
+    /**
+     * Returns the yaw/pitch that keeps the scene point under the cursor under the cursor.
+     *
+     * A pure rotation about the camera centre moves a point by the angle between the view rays
+     * through the old and new cursor pixels, so the scene follows the mouse like a turned cylinder.
+     */
+    private getRotationDelta(e: MouseEvent): { yaw: number; pitch: number } {
+        const native = this.camera?.native;
+        const dom = this.renderer.native.domElement;
+
+        if (!(native instanceof Gfx.PerspectiveCamera) || dom.clientHeight === 0) {
+            const speed = this.options?.rotationSpeed ?? 0.0027;
+
+            return { yaw: (e.clientX - this.lastMouseX) * speed, pitch: (e.clientY - this.lastMouseY) * speed };
+        }
+
+        const rect = dom.getBoundingClientRect();
+        const centerX = rect.left + rect.width / 2;
+        const centerY = rect.top + rect.height / 2;
+        const focal = (rect.height / 2) / Math.tan(Gfx.MathUtils.degToRad(native.fov) / 2);
+
+        return {
+            yaw: Math.atan((e.clientX - centerX) / focal) - Math.atan((this.lastMouseX - centerX) / focal),
+            pitch: Math.atan((e.clientY - centerY) / focal) - Math.atan((this.lastMouseY - centerY) / focal),
+        };
     }
 
     /**
@@ -231,18 +281,20 @@ export class CameraMovement extends RendererPlugin<CameraMovementOptions>
             return;
         }
 
-        // Alt + left/right mouse button: orbit-style rotation.
-        if ((this.isAltPressed && this.isDragging) || e.buttons === 2) {
-            const deltaX = e.clientX - this.lastMouseX;
-            const deltaY = e.clientY - this.lastMouseY;
+        // Left button (over empty canvas), Alt + left, or right button: orbit-style rotation.
+        if ((this.isAltPressed && this.isDragging) || e.buttons === 2 || (this.isDragging && (e.buttons & 1))) {
+            const { yaw, pitch } = this.getRotationDelta(e);
 
-            const yaw = -deltaX * (this.options?.rotationSpeed ?? 0.0027);
-            const pitch = -deltaY * (this.options?.rotationSpeed ?? 0.0027);
+            // The right button rotates in the opposite direction to the left one, so the two
+            // buttons feel like mirror images of each other.
+            const reverse = (e.buttons & 2) !== 0;
+            const yawDelta = reverse ? -yaw : yaw;
+            const pitchDelta = reverse ? -pitch : pitch;
 
             const euler = new Gfx.Euler().setFromQuaternion(camera.quaternion, 'YXZ');
-            euler.y += yaw;
+            euler.y += yawDelta;
             const PI_2 = Math.PI / 2;
-            euler.x = Math.max(-PI_2, Math.min(PI_2, euler.x + pitch));
+            euler.x = Math.max(-PI_2, Math.min(PI_2, euler.x + pitchDelta));
             euler.z = 0;
 
             camera.quaternion.setFromEuler(euler);

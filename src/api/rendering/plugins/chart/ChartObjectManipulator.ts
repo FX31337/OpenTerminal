@@ -5,6 +5,8 @@ import * as Gfx from 'three';
 import { ObjectPicker } from "../ObjectPicker";
 import { Series } from "../../objects/Series";
 import { Chart } from "../../objects/Chart";
+import { ChartPane } from "../../objects/ChartPane";
+import { Button3D } from "../../objects/Button3D";
 import { isUiBlockingInput } from "../../isUiBlockingInput";
 
 type ChartHit = {
@@ -53,6 +55,15 @@ export class ChartObjectManipulator extends RendererPlugin<ChartObjectManipulato
     // Whether the mouse is currently being dragged for chart scrolling.
     private isScrolling = false;
 
+    /**
+     * Pane the current scroll drag moves vertically, or `null` when it moves none.
+     *
+     * It is resolved once, when the drag starts, and kept for the whole gesture. Re-resolving it
+     * on every mousemove made the scroll jump to another grid (or stop entirely) as soon as the
+     * pointer crossed a grid boundary or the gap next to a detached pane.
+     */
+    private _scrollPane: ChartPane | null = null;
+
     // Vector2 cache.
     private _cacheVector2: Gfx.Vector2 = new Gfx.Vector2();
 
@@ -81,6 +92,294 @@ export class ChartObjectManipulator extends RendererPlugin<ChartObjectManipulato
     // Global bar index (barsStartIndex + series-local index) of the selected bar, or -1 if none.
     private _selectedGlobalBarIndex: number = -1;
 
+    /** Button the pointer is currently over, or `null` when it is over none. */
+    private _hoveredButton: Button3D | null = null;
+
+    /** Pane whose title strip is currently being dragged, or `null`. */
+    private _draggedPane: ChartPane | null = null;
+
+    /** Pane whose title strip is currently hovered, or `null`. */
+    private _hoveredDragPane: ChartPane | null = null;
+
+    /** Chart-local position of the cursor when the pane drag started. */
+    private _dragStartLocal: Gfx.Vector3 = new Gfx.Vector3();
+
+    /** Chart-local position of the dragged pane when the drag started. */
+    private _dragStartPane: { x: number; y: number } = { x: 0, y: 0 };
+
+    /** Index the dragged pane would be attached at, or `null` when it would stay detached. */
+    private _attachIndex: number | null = null;
+
+    /**
+     * Chart-local position of the dragged pane's bottom-left corner while it is being dragged.
+     *
+     * A stacked pane stays in place during the drag, so this is where the ghost is drawn and where
+     * the pane ends up when it is dropped away from the stack.
+     */
+    private _ghostPosition: { x: number; y: number } = { x: 0, y: 0 };
+
+    /** Tooltip element showing the title of the hovered button. */
+    private _buttonTooltip: HTMLDivElement = document.createElement('div');
+
+    /** Whether the button tooltip has been attached to the document. */
+    private _buttonTooltipAttached: boolean = false;
+
+    /** Moves the button tooltip next to the mouse cursor. */
+    private positionButtonTooltip = (event: MouseEvent): void => {
+        this._buttonTooltip.style.left = `${event.pageX + 12}px`;
+        this._buttonTooltip.style.top = `${event.pageY + 12}px`;
+    };
+
+    /**
+     * Returns every 3D button of the chart, so they can be picked before the chart geometry.
+     */
+    private getChartButtons(chart: Chart): Button3D[] {
+        const buttons: Button3D[] = [];
+
+        for (const pane of chart.panes) {
+            if (pane.closeButton.visible)
+                buttons.push(pane.closeButton);
+
+            if (pane.addGridButton.visible)
+                buttons.push(pane.addGridButton);
+        }
+
+        return buttons;
+    }
+
+    /**
+     * Updates which title strip is outlined as grabbable.
+     *
+     * The drag handle itself is invisible, so the outline is what tells the user the grid can be
+     * grabbed and moved.
+     */
+    private updateHoveredDragHandle(pane: ChartPane | null): void {
+        if (this._hoveredDragPane === pane)
+            return;
+
+        this._hoveredDragPane?.setDragHandleHovered(false);
+        this._hoveredDragPane = pane;
+        pane?.setDragHandleHovered(true);
+    }
+
+    /**
+     * Finds the pane whose title strip is under the cursor, or `null` when there is none.
+     *
+     * The title strip is the invisible `dragHandle` quad above each grid, so dragging it detaches
+     * the pane from the stack.
+     */
+    private findPaneDragHandle(objectPicker: ObjectPicker, viewportPosition: Gfx.Vector2): ChartPane | null {
+        const chart = this.options.chart;
+
+        if (!chart)
+            return null;
+
+        const handles = chart.panes.map(pane => pane.dragHandle);
+        const intersections = objectPicker.pick(this.scene!, this.camera!, viewportPosition, Gfx.Mesh, handles) ?? [];
+
+        for (const intersection of intersections) {
+            const pane = intersection.object.userData?.pane;
+
+            if (pane instanceof ChartPane)
+                return pane;
+        }
+
+        return null;
+    }
+
+    /**
+     * Starts dragging a pane by its title strip.
+     *
+     * A stacked pane stays exactly where it is while it is dragged: only a ghost outline follows
+     * the cursor, so the stack never jumps around. A pane that is already detached is moved
+     * directly, because it is not part of the stack any more.
+     */
+    private startPaneDrag(pane: ChartPane, viewportPosition: Gfx.Vector2): void {
+        const chart = this.options.chart;
+        const local = this.getChartLocalPoint(viewportPosition);
+
+        if (!chart || !local)
+            return;
+
+        this._draggedPane = pane;
+        this._dragStartLocal.copy(local);
+        // The pane's grid origin is its horizontal center and its bottom edge. A stacked pane sits
+        // at x = 0 and y = offsetY; a detached one keeps its own position.
+        this._dragStartPane = {
+            x: pane.detached ? pane.detachedX : 0,
+            y: pane.detached ? pane.detachedY : pane.offsetY,
+        };
+        this._attachIndex = null;
+
+        // A stacked pane keeps its place; the ghost shows where it would land.
+        if (!pane.detached) {
+            this._ghostPosition = { ...this._dragStartPane };
+            chart.setDragGhost(this._ghostPosition.x, this._ghostPosition.y);
+            return;
+        }
+
+        pane.detach();
+        chart.layoutPanes();
+    }
+
+    /**
+     * Moves the dragged pane and previews where it would be attached.
+     */
+    private updatePaneDrag(viewportPosition: Gfx.Vector2): void {
+        const chart = this.options.chart;
+        const pane = this._draggedPane;
+        const local = this.getChartLocalPoint(viewportPosition);
+
+        if (!chart || !pane || !local)
+            return;
+
+        // The pane (or its ghost) shifts with the cursor by the same delta the cursor moved since
+        // the drag started, so it keeps the offset at which it was grabbed instead of jumping to
+        // center on the pointer.
+        const nextX = this._dragStartPane.x + (local.x - this._dragStartLocal.x);
+        const nextY = this._dragStartPane.y + (local.y - this._dragStartLocal.y);
+
+        // A detached pane follows the cursor directly.
+        if (pane.detached) {
+            pane.detachedX = nextX;
+            pane.detachedY = nextY;
+
+            pane.grid.position.set(pane.detachedX, pane.detachedY, 0);
+
+            // The pane moved, so the chart's bounding box (which covers detached panes) is stale.
+            chart.invalidatedBBox = true;
+
+            this._ghostPosition = { x: pane.detachedX, y: pane.detachedY };
+        }
+        else {
+            // A stacked pane stays put; only the ghost follows the cursor.
+            this._ghostPosition = { x: nextX, y: nextY };
+
+            chart.setDragGhost(this._ghostPosition.x, this._ghostPosition.y);
+        }
+
+        // Preview the attach position: a green line between the grids, or nothing when the pane is
+        // too far from the stack and would stay detached.
+        const index = chart.getAttachIndexAt(local.x, local.y);
+
+        this._attachIndex = index;
+        chart.setDropLine(index === null ? null : chart.getAttachLineY(index));
+    }
+
+    /**
+     * Finishes a pane drag, attaching the pane when it was dropped near the stack.
+     */
+    private endPaneDrag(): void {
+        const chart = this.options.chart;
+        const pane = this._draggedPane;
+        const index = this._attachIndex;
+        const ghostPosition = { ...this._ghostPosition };
+
+        this._draggedPane = null;
+        this._attachIndex = null;
+
+        chart?.setDropLine(null);
+        chart?.setDragGhost(null);
+
+        if (!chart || !pane)
+            return;
+
+        if (index === null) {
+            // Dropped away from the stack, so the pane leaves it and stays where the ghost was.
+            // `detach()` resets the position to the pane's stacked place, so it is applied first
+            // and the ghost position is written afterwards.
+            if (!pane.detached)
+                pane.detach();
+
+            pane.detachedX = ghostPosition.x;
+            pane.detachedY = ghostPosition.y;
+
+            chart.invalidatedBBox = true;
+
+            chart.layoutPanes();
+            chart.refreshSeriesData();
+            return;
+        }
+
+        chart.attachPaneAt(pane, index);
+    }
+
+    /**
+     * Finds the 3D button under the cursor, or `null` when there is none.
+     *
+     * Buttons are picked before the chart geometry, so clicking one never selects a bar behind it.
+     */
+    private findButtonHit(objectPicker: ObjectPicker, viewportPosition: Gfx.Vector2): Button3D | null {
+        const chart = this.options.chart;
+
+        if (!chart)
+            return null;
+
+        const buttons = this.getChartButtons(chart);
+
+        if (buttons.length === 0)
+            return null;
+
+        // A button is a group, and the raycaster does not descend into a group's children when it
+        // is given an explicit list, so the meshes are picked and resolved back to their button.
+        const meshes: Gfx.Mesh[] = [];
+
+        for (const button of buttons)
+            meshes.push(...button.getPickMeshes());
+
+        const intersections = objectPicker.pick(this.scene!, this.camera!, viewportPosition, Gfx.Mesh, meshes) ?? [];
+
+        for (const intersection of intersections) {
+            const button = intersection.object.userData?.button;
+
+            if (button instanceof Button3D)
+                return button;
+        }
+
+        return null;
+    }
+
+    /**
+     * Updates which button is hovered and shows its tooltip.
+     */
+    private updateHoveredButton(button: Button3D | null, event: MouseEvent): void {
+        if (this._hoveredButton === button) {
+            if (button)
+                this.positionButtonTooltip(event);
+
+            return;
+        }
+
+        this._hoveredButton?.setHovered(false);
+        this._hoveredButton = button;
+        button?.setHovered(true);
+
+        if (!button || !button.title) {
+            this._buttonTooltip.style.display = 'none';
+            return;
+        }
+
+        if (!this._buttonTooltipAttached) {
+            this._buttonTooltip.classList.add('chart-tooltip');
+            document.body.appendChild(this._buttonTooltip);
+            document.addEventListener('mousemove', this.positionButtonTooltip);
+            this._buttonTooltipAttached = true;
+        }
+
+        this._buttonTooltip.textContent = button.title;
+        this._buttonTooltip.style.display = 'block';
+        this.positionButtonTooltip(event);
+    }
+
+    /**
+     * Hides the button tooltip and clears the hover state of the hovered button.
+     */
+    private clearHoveredButton(): void {
+        this._hoveredButton?.setHovered(false);
+        this._hoveredButton = null;
+        this._buttonTooltip.style.display = 'none';
+    }
+
     /**
      * Creates a new ChartObjectManipulator plugin.
      * @param rendererPass The render pass that this plugin is attached to.
@@ -104,6 +403,11 @@ export class ChartObjectManipulator extends RendererPlugin<ChartObjectManipulato
                 this.centerCameraOnChart();
             }
         }
+    }
+
+    /** The chart the plugin currently manipulates, or `undefined` when none is set. */
+    public getCurrentChart(): Chart | undefined {
+        return this.options.chart;
     }
 
     /**
@@ -157,10 +461,58 @@ export class ChartObjectManipulator extends RendererPlugin<ChartObjectManipulato
         }
 
         const bbox = this.options.chart.getBBox();
-        this.camera.position.set((bbox.min.x + bbox.max.x) / 2, (bbox.min.y + bbox.max.y) / 2, 0.8);
-        this.camera.lookAt((bbox.min.x + bbox.max.x) / 2, (bbox.min.y + bbox.max.y) / 2, 2);
+        const centerX = (bbox.min.x + bbox.max.x) / 2;
+
+        // The 3D buttons sit outside of the chart's own box — the close button above the top-most
+        // grid and the "Add grid" button under the bottom-most one — so the framing has to cover
+        // them as well, otherwise they end up clipped by the viewport edge.
+        const content = this.getContentBounds(this.options.chart);
+        const centerY = (content.min.y + content.max.y) / 2;
+
+        // The chart grows downwards as grids are added, so the camera has to back off far enough
+        // for the whole stack to fit. The distance is derived from the content's height and the
+        // camera's vertical field of view, with a small margin so the outermost grid is not
+        // clipped by the viewport edge.
+        const contentHeight = Math.max(content.max.y - content.min.y, 0.0001);
+        const fovRadians = this.camera.native instanceof Gfx.PerspectiveCamera
+            ? this.camera.native.fov * Math.PI / 180
+            : Math.PI / 3;
+        const distance = contentHeight / (2 * Math.tan(fovRadians / 2)) * 1.3;
+
+        // The camera sits in front of the chart (positive Z) and looks back at its plane, so the
+        // whole stack of grids is in view no matter how many there are.
+        //
+        // The rotation is set explicitly instead of using `lookAt()`: `Camera` is an `Object3D`
+        // wrapper around the native camera, so `lookAt()` would apply the *object* convention
+        // (+Z towards the target) and end up pointing the native camera away from the chart.
+        this.camera.position.set(centerX, centerY, distance);
+        this.camera.rotation.set(0, 0, 0);
 
         console.log("Centered camera on chart:", this.options.chart, bbox);
+    }
+
+    /**
+     * Returns the vertical extent the camera has to frame: the chart's own box plus the 3D buttons
+     * that sit above and below it.
+     */
+    private getContentBounds(chart: Chart): Gfx.Box3 {
+        const bounds = chart.getBBox().clone();
+
+        for (const pane of chart.panes) {
+            for (const button of [pane.closeButton, pane.addGridButton]) {
+                if (!button.visible)
+                    continue;
+
+                // The buttons are children of the pane's grid, so their position is pane-local.
+                const halfHeight = button.height / 2;
+                const center = pane.offsetY + button.position.y;
+
+                bounds.expandByPoint(new Gfx.Vector3(0, center - halfHeight, 0));
+                bounds.expandByPoint(new Gfx.Vector3(0, center + halfHeight, 0));
+            }
+        }
+
+        return bounds;
     }
 
     // Re-applies _selectedGlobalBarIndex to the current bar window after a scroll.
@@ -220,16 +572,16 @@ export class ChartObjectManipulator extends RendererPlugin<ChartObjectManipulato
     }
 
     /**
-     * Intersects the cursor ray with the chart's plane and returns the resulting X position in
+     * Intersects the cursor ray with the chart's plane and returns the resulting position in
      * chart-local space.
      *
      * The chart is flat, so the cursor ray is intersected with the chart's own plane. Deriving
      * the plane from the chart's world matrix keeps this correct if the chart is ever moved or
      * rotated in the scene. The matrix is refreshed by the render loop every frame.
      *
-     * @returns The chart-local X of the cursor, or `null` when the ray misses the chart plane.
+     * @returns The chart-local position of the cursor, or `null` when the ray misses the chart plane.
      */
-    private getChartLocalX(viewportPosition: Gfx.Vector2): number | null {
+    private getChartLocalPoint(viewportPosition: Gfx.Vector2): Gfx.Vector3 | null {
         const chart = this.options?.chart;
         const camera = this.camera;
 
@@ -249,7 +601,105 @@ export class ChartObjectManipulator extends RendererPlugin<ChartObjectManipulato
         this._hoverLocal.copy(this._hoverIntersection);
         chart.worldToLocal(this._hoverLocal);
 
-        return this._hoverLocal.x;
+        return this._hoverLocal;
+    }
+
+    /**
+     * Intersects the cursor ray with the chart's plane and returns the resulting X position in
+     * chart-local space.
+     *
+     * @returns The chart-local X of the cursor, or `null` when the ray misses the chart plane.
+     */
+    private getChartLocalX(viewportPosition: Gfx.Vector2): number | null {
+        return this.getChartLocalPoint(viewportPosition)?.x ?? null;
+    }
+
+    /**
+     * Resolves which pane of the chart the cursor is over and remembers it on the chart.
+     *
+     * Vertical scrolling is applied to that pane only, so dragging inside one grid never moves the
+     * others. The pane is cleared when the cursor is not over any grid, so the camera rotation can
+     * tell an empty-canvas drag from a drag that scrolls a grid.
+     *
+     * @returns The pane under the cursor, or `null` when the cursor is outside of the chart.
+     */
+    private updateHoveredPane(viewportPosition: Gfx.Vector2): ChartPane | null {
+        const chart = this.options?.chart;
+
+        if (!chart)
+            return null;
+
+        const local = this.getChartLocalPoint(viewportPosition);
+
+        if (!local) {
+            chart.hoveredPane = null;
+            return null;
+        }
+
+        const bbox = chart.getBBox();
+
+        if (local.x < bbox.min.x || local.x > bbox.max.x || local.y < bbox.min.y || local.y > bbox.max.y) {
+            chart.hoveredPane = null;
+            return null;
+        }
+
+        // The X position is passed as well, so a detached pane is only hovered inside its own
+        // horizontal extent — it can be moved sideways, and its vertical band may overlap a grid
+        // that is still in the stack.
+        chart.hoveredPane = chart.getPaneAtY(local.y, local.x);
+
+        return chart.hoveredPane;
+    }
+
+    /**
+     * Returns whether the pointer at the given client position is over one of the chart's grids.
+     *
+     * The camera rotation uses this to decide whether the left mouse button should rotate the
+     * camera (pointer over empty canvas) or scroll the grid under it.
+     */
+    public isPointerOverGridAt(clientX: number, clientY: number): boolean {
+        this._cacheVector2.set(clientX, clientY);
+
+        return this.updateHoveredPane(this.renderer.clientToViewport(this._cacheVector2)) != null;
+    }
+
+    /**
+     * Returns whether the pointer at the given client position is over any part of the chart that
+     * owns the left mouse button.
+     *
+     * That is the grid itself, the title strip above it (which drags the grid) and the 3D buttons.
+     * The camera rotation uses this so a drag that starts on a grid's title strip moves the grid
+     * instead of orbiting the camera — the title strip sits above the grid's box, so a plain
+     * grid hit-test alone would report empty canvas there.
+     */
+    public isPointerOverChartAt(clientX: number, clientY: number): boolean {
+        this._cacheVector2.set(clientX, clientY);
+        const viewportPosition = this.renderer.clientToViewport(this._cacheVector2);
+
+        if (this.updateHoveredPane(viewportPosition) != null)
+            return true;
+
+        const objectPicker = this.rendererPass.tryGetPlugin(ObjectPicker);
+
+        if (!objectPicker || !this.scene || !this.camera)
+            return false;
+
+        return this.findButtonHit(objectPicker, viewportPosition) != null
+            || this.findPaneDragHandle(objectPicker, viewportPosition) != null;
+    }
+
+    /**
+     * Returns whether the pointer at the given viewport position is over the given pane.
+     */
+    private isPointerOverPane(pane: ChartPane, viewportPosition: Gfx.Vector2): boolean {
+        const local = this.getChartLocalPoint(viewportPosition);
+
+        if (!local)
+            return false;
+
+        const box = pane.getBBox();
+
+        return local.x >= box.min.x && local.x <= box.max.x && local.y >= box.min.y && local.y <= box.max.y;
     }
 
     /**
@@ -257,26 +707,39 @@ export class ChartObjectManipulator extends RendererPlugin<ChartObjectManipulato
      * drawn bar or value point.
      *
      * The cursor ray is intersected with the chart's plane and the resulting X position is mapped
-     * back onto the bar layout, so hovering anywhere over the chart resolves to the nearest bar.
-     * This is what lets a single hover report the values of every indicator at that bar.
+     * back onto the bar layout, so hovering anywhere over a grid resolves to the nearest bar. This
+     * is what lets a single hover report the values of every indicator at that bar, and it also
+     * works over a grid that has no indicators attached yet.
+     *
+     * The bar layout is derived from the chart itself rather than from a series, so an empty grid
+     * still resolves a column. A detached pane is offset horizontally, so its own X offset is
+     * subtracted before the column is computed.
      *
      * @returns The bar index within the visible window, or -1 when the cursor is outside the chart.
      */
     private findNearestBarIndex(viewportPosition: Gfx.Vector2): number {
         const chart = this.options?.chart;
 
-        if (!chart || !this.camera || chart.series.length === 0)
+        if (!chart || !this.camera)
             return -1;
 
-        const localX = this.getChartLocalX(viewportPosition);
+        const local = this.getChartLocalPoint(viewportPosition);
 
-        if (localX === null)
+        if (!local)
             return -1;
 
-        const bbox = chart.getBBox();
+        // The cursor has to be over one of the grids; the gaps between them and the empty canvas
+        // resolve to no column.
+        const pane = chart.getPaneAtY(local.y, local.x);
 
-        if (localX < bbox.min.x || localX > bbox.max.x ||
-            this._hoverLocal.y < bbox.min.y || this._hoverLocal.y > bbox.max.y)
+        if (!pane)
+            return -1;
+
+        // A stacked pane is matched by Y alone, so the horizontal extent is checked here to keep
+        // the guide from appearing while the cursor is beside the grid.
+        const paneBox = pane.getBBox();
+
+        if (local.x < paneBox.min.x || local.x > paneBox.max.x)
             return -1;
 
         const step = chart.worldPerBar;
@@ -285,7 +748,13 @@ export class ChartObjectManipulator extends RendererPlugin<ChartObjectManipulato
             return -1;
 
         // Bars are laid out at (index + 1) * step in series-local space (see Series.layoutBars()).
-        const index = Math.round((localX - chart.series[0].position.x) / step) - 1;
+        // The series of a pane are offset by the chart's horizontal scroll and, for a detached
+        // pane, by the pane's own X offset.
+        const paneOffsetX = pane.detached ? pane.detachedX : 0;
+        const shiftedPositionX = chart.scrollX % chart.worldPerBar;
+        const seriesX = -chart.baseChartWidth / 2 - shiftedPositionX + paneOffsetX;
+
+        const index = Math.round((local.x - seriesX) / step) - 1;
 
         return index >= 0 && index < chart.numBarsVisible ? index : -1;
     }
@@ -453,6 +922,11 @@ export class ChartObjectManipulator extends RendererPlugin<ChartObjectManipulato
         // The window lost focus, so no bar is hovered any more.
         this.resetHoverStates();
         this.options.chart?.setHoveredBarIndex(-1);
+        this.clearHoveredButton();
+        this.updateHoveredDragHandle(null);
+
+        if (this.options.chart)
+            this.options.chart.hoveredPane = null;
     }
 
     /**
@@ -460,6 +934,11 @@ export class ChartObjectManipulator extends RendererPlugin<ChartObjectManipulato
      * @param e The mouse event.
      */
     private handleMouseDown(e: MouseEvent): void {
+        // The pane the drag starts in is the one that scrolls vertically, so it is resolved before
+        // the drag begins.
+        this._cacheVector2.set(e.clientX, e.clientY);
+        const hoveredPane = this.updateHoveredPane(this.renderer.clientToViewport(this._cacheVector2));
+
         if (e.altKey && e.button === 0 || e.button === 2) {
             this.isDragging = true;
             this.lastMouseX = e.offsetX;
@@ -467,10 +946,15 @@ export class ChartObjectManipulator extends RendererPlugin<ChartObjectManipulato
             e.preventDefault();
         }
         else
-        if (e.button === 0) {
+        if (e.button === 0 && hoveredPane) {
+            // The left button scrolls the grid under the pointer. When no grid is hovered the left
+            // button is left to the CameraMovement plugin, which rotates the camera instead.
             this.isScrolling = true;
             this.lastMouseX = e.offsetX;
             this.lastMouseY = e.offsetY;
+            // The pane that scrolls vertically is fixed for the whole drag, so crossing a grid
+            // boundary while dragging cannot switch the target.
+            this._scrollPane = hoveredPane;
             e.preventDefault();
         }
 
@@ -485,6 +969,25 @@ export class ChartObjectManipulator extends RendererPlugin<ChartObjectManipulato
             const viewportPosition = this.renderer.clientToViewport(this._cacheVector2);
 
             if (objectPicker) {
+                // A 3D button wins over the chart geometry, so clicking one never selects a bar
+                // behind it. The click is consumed, so the chart does not start scrolling either.
+                const button = this.findButtonHit(objectPicker, viewportPosition);
+
+                if (button) {
+                    this.isScrolling = false;
+                    button.onClick?.();
+                    return;
+                }
+
+                // The title strip above a grid detaches it, so it can be moved freely.
+                const dragPane = this.findPaneDragHandle(objectPicker, viewportPosition);
+
+                if (dragPane) {
+                    this.isScrolling = false;
+                    this.startPaneDrag(dragPane, viewportPosition);
+                    return;
+                }
+
                 const hit = this.findChartHit(objectPicker, viewportPosition);
                 const wasSelected = this.isSameTarget(hit, this._selectedTarget);
 
@@ -520,8 +1023,15 @@ export class ChartObjectManipulator extends RendererPlugin<ChartObjectManipulato
         // Otherwise hovering the side panel would highlight bars and scroll the chart.
         if (!this.renderer.isPointerOver) {
             this.isScrolling = false;
+            this._scrollPane = null;
             this.resetHoverStates();
             this.options?.chart?.setHoveredBarIndex(-1);
+            this.clearHoveredButton();
+            this.updateHoveredDragHandle(null);
+
+            if (this.options?.chart)
+                this.options.chart.hoveredPane = null;
+
             return;
         }
 
@@ -533,21 +1043,45 @@ export class ChartObjectManipulator extends RendererPlugin<ChartObjectManipulato
         this._cacheVector2.set(e.clientX, e.clientY);
         const viewportPosition = this.renderer.clientToViewport(this._cacheVector2);
 
+        // The pane under the cursor is resolved before anything else, so the hover highlight and
+        // the camera-rotation decision always match the grid the pointer is actually over.
+        this.updateHoveredPane(viewportPosition);
+
+        // A pane being dragged by its title strip follows the cursor and previews its attach
+        // position, instead of scrolling the chart.
+        if (this._draggedPane) {
+            this.updatePaneDrag(viewportPosition);
+            return;
+        }
+
         if (this.isScrolling) {
+            const chart = this.options.chart;
+            const pane = this._scrollPane;
+
+            // The drag only scrolls while the pointer stays over the grid it started in. Moving the
+            // pointer off that grid ends the scroll, so the chart does not keep moving while the
+            // user is pointing somewhere else.
+            if (!chart || !pane || !this.isPointerOverPane(pane, viewportPosition)) {
+                this.isScrolling = false;
+                this._scrollPane = null;
+                return;
+            }
+
             // Dragging scrolls the chart the same way the pointer moves: dragging left reveals the
             // bars to the right, dragging up reveals the prices above. The pixel delta is
             // converted into world units so the chart follows the cursor exactly, and the scroll
             // is applied without interpolation so the chart does not lag behind the pointer.
+            //
+            // Horizontal scrolling is chart-wide (every grid shares the same bars), while the
+            // vertical scroll only moves the pane the drag started in.
             const worldPerPixel = this.getWorldPerPixel();
-            const chart = this.options.chart;
 
-            if (chart) {
-                chart.scrollTo(
-                    chart.targetScrollX - e.movementX * worldPerPixel.x,
-                    chart.targetScrollY - e.movementY * worldPerPixel.y,
-                    true
-                );
-            }
+            chart.scrollTo(
+                chart.targetScrollX - e.movementX * worldPerPixel.x,
+                pane.targetScrollY - e.movementY * worldPerPixel.y,
+                true,
+                pane
+            );
 
             this._restoreSelection();
         }
@@ -556,6 +1090,31 @@ export class ChartObjectManipulator extends RendererPlugin<ChartObjectManipulato
 
             if (!chart)
                 return;
+
+            // Buttons are hovered before the chart geometry, so the pointer feedback matches what a
+            // click would do.
+            const button = this.findButtonHit(objectPicker, viewportPosition);
+
+            this.updateHoveredButton(button, e);
+
+            if (button) {
+                chart.setHoveredBarIndex(-1);
+                this.resetHoverStates();
+                this.updateHoveredDragHandle(null);
+                return;
+            }
+
+            // The title strip above a grid can be grabbed to move the grid, so it is outlined while
+            // the pointer is over it.
+            const dragPane = this.findPaneDragHandle(objectPicker, viewportPosition);
+
+            this.updateHoveredDragHandle(dragPane);
+
+            if (dragPane) {
+                chart.setHoveredBarIndex(-1);
+                this.resetHoverStates();
+                return;
+            }
 
             const hit = this.findChartHit(objectPicker, viewportPosition);
 
@@ -586,6 +1145,12 @@ export class ChartObjectManipulator extends RendererPlugin<ChartObjectManipulato
         this.isDragging = false;
         this.isAltPressed = false;
         this.isScrolling = false;
+        this._scrollPane = null;
+
+        // Releasing the mouse finishes a pane drag, attaching the pane when it was dropped near
+        // the stack.
+        if (this._draggedPane)
+            this.endPaneDrag();
     }
 
     /**
@@ -595,6 +1160,11 @@ export class ChartObjectManipulator extends RendererPlugin<ChartObjectManipulato
     private handleMouseLeave(): void {
         this.resetHoverStates();
         this.options.chart?.setHoveredBarIndex(-1);
+        this.clearHoveredButton();
+        this.updateHoveredDragHandle(null);
+
+        if (this.options.chart)
+            this.options.chart.hoveredPane = null;
     }
 
     /**

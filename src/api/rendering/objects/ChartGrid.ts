@@ -1,5 +1,6 @@
 import * as Gfx from 'three';
-import { Chart } from './Chart';
+import { type Chart } from './Chart';
+import { type ChartPane } from './ChartPane';
 import { RendererRenderPass } from './../../rendering/RendererRenderPass';
 import { Renderer } from './../Renderer';
 
@@ -25,6 +26,14 @@ export class ChartGrid extends Gfx.Object3D
      * The chart that this grid belongs to.
      */
     public chart: Chart;
+
+    /**
+     * The pane this grid draws.
+     *
+     * The grid is positioned at the pane's vertical offset, so all of its geometry and labels are
+     * expressed in pane-local coordinates (`y` spans `0 .. pane.height`).
+     */
+    public pane: ChartPane;
 
     /**
      * Tracks the number of grid lines to avoid unnecessary buffer reallocations.
@@ -70,17 +79,93 @@ export class ChartGrid extends Gfx.Object3D
     ].map(minutes => minutes * 60_000);
 
     /**
+     * Minimum on-screen distance between two adjacent vertical labels, in CSS pixels.
+     *
+     * A date label is about 60 px wide, so anything below this makes neighbouring labels overlap.
+     * The spacing is measured in screen space rather than in world units, because the world-space
+     * distance between two labels shrinks as the camera moves away — a fixed world-space limit
+     * would let the labels collide as soon as the user zooms out.
+     */
+    private static readonly MIN_LABEL_PIXEL_DISTANCE: number = 80;
+
+    /**
+     * World units covered by one screen pixel at the pane's plane.
+     *
+     * Derived from the pane's projected width, so it stays correct while the camera moves, rotates
+     * or the viewport is resized. Returns 0 when the projection is not available yet.
+     */
+    private getWorldPerPixel(): number {
+        const pass = RendererRenderPass.Current;
+        const camera = pass?.camera?.native;
+        const container = pass?.renderer.container;
+
+        if (!camera || !container)
+            return 0;
+        const width = container.clientWidth;
+
+        if (width <= 0)
+            return 0;
+
+        const bbox = this.pane.getLocalBBox();
+
+        this._tempVector.set(bbox.min.x, bbox.min.y, 0).applyMatrix4(this.matrixWorld).project(camera);
+        const leftX = this._tempVector.x;
+
+        this._tempVector.set(bbox.max.x, bbox.min.y, 0).applyMatrix4(this.matrixWorld).project(camera);
+        const rightX = this._tempVector.x;
+
+        // NDC spans -1..1, i.e. two units across the whole viewport.
+        const pixelWidth = Math.abs(rightX - leftX) / 2 * width;
+
+        if (!Number.isFinite(pixelWidth) || pixelWidth <= 0)
+            return 0;
+
+        return this.pane.width / pixelWidth;
+    }
+
+    /**
+     * Vertical line positions computed for `verticalLinesFrameId`, or `null` when stale.
+     *
+     * The step depends on the camera distance, so the positions are recomputed every frame. They
+     * are cached within a frame because the layout, the colors and the labels all need them.
+     */
+    private verticalLinesCache: { x: number; timeMs: number }[] | null = null;
+
+    /** Frame id (see Renderer.frameId) the cached vertical line positions belong to. */
+    private verticalLinesFrameId: number = -1;
+
+    /**
      * Returns the vertical grid lines: their world-space X position and the time they mark.
      *
      * Lines sit on round times (e.g. 00:00, 00:05, ...), using the smallest step that is not
      * shorter than a bar and keeps the visible line count within `maxVerticalLines`. A line may
      * fall between bars, or before the first bar. Lines outside the chart are dropped.
      *
+     * The step is also chosen so that two adjacent labels stay at least
+     * `MIN_LABEL_PIXEL_DISTANCE` apart on screen. Because the steps are discrete, moving the camera
+     * away makes the grid jump to the next coarser step — first showing half of the lines, then
+     * half of those again — instead of letting the labels overlap.
+     *
      * Both the rendered lines and their labels use this, so they cannot drift apart.
      */
     public getVerticalLinePositions(): { x: number; timeMs: number }[] {
+        if (this.verticalLinesCache !== null && this.verticalLinesFrameId === Renderer.frameId)
+            return this.verticalLinesCache;
+
+        const lines = this.computeVerticalLinePositions();
+
+        this.verticalLinesCache = lines;
+        this.verticalLinesFrameId = Renderer.frameId;
+
+        return lines;
+    }
+
+    /**
+     * Computes the vertical grid lines for the current camera distance.
+     */
+    private computeVerticalLinePositions(): { x: number; timeMs: number }[] {
         const chart = this.chart;
-        const bbox = chart.getBBox();
+        const bbox = this.pane.getLocalBBox();
         const wpb = chart.worldPerBar;
         const barMs = chart.barDurationMs;
 
@@ -88,7 +173,7 @@ export class ChartGrid extends Gfx.Object3D
             return [];
 
         const left = bbox.min.x;
-        const origin = -chart.chartWidth / 2 - chart.scrollX;
+        const origin = -this.pane.width / 2 - chart.scrollX;
 
         // Bar `f` (fractional dataset index) is drawn at `origin + (f + 1) * wpb`.
         const indexAtX = (x: number): number => (x - origin) / wpb - 1;
@@ -100,6 +185,13 @@ export class ChartGrid extends Gfx.Object3D
         if (tMin === null || tMax === null)
             return [];
 
+        // The minimum spacing is expressed in world units, but derived from the on-screen distance
+        // the labels need, so it follows the camera distance.
+        const worldPerPixel = this.getWorldPerPixel();
+        const minDistance = worldPerPixel > 0
+            ? ChartGrid.MIN_LABEL_PIXEL_DISTANCE * worldPerPixel
+            : chart.minVerticalLineDistance;
+
         let step = ChartGrid.TIME_STEPS_MS[ChartGrid.TIME_STEPS_MS.length - 1];
 
         for (const candidate of ChartGrid.TIME_STEPS_MS) {
@@ -107,7 +199,7 @@ export class ChartGrid extends Gfx.Object3D
                 continue;
 
             const tooMany = (tMax - tMin) / candidate > chart.maxVerticalLines;
-            const tooClose = candidate / barMs * wpb < chart.minVerticalLineDistance;
+            const tooClose = candidate / barMs * wpb < minDistance;
 
             if (!tooMany && !tooClose) {
                 step = candidate;
@@ -226,7 +318,7 @@ export class ChartGrid extends Gfx.Object3D
      * Lists every last-price line whose label is within reach of the mouse's vertical position, nearest first.
      */
     private updateLastPriceHoverContent(mouseY: number): void {
-        const lines = this.chart.lastPriceLines;
+        const lines = this.pane.lastPriceLines;
         const reach = 16;
         const nearby: { distance: number; html: string }[] = [];
 
@@ -244,7 +336,7 @@ export class ChartGrid extends Gfx.Object3D
 
             const line = lines[i];
             const color = `#${line.color.toString(16).padStart(6, '0')}`;
-            const value = line.value.toFixed(this.chart.priceDigits);
+            const value = line.value.toFixed(this.pane.priceDigits);
 
             // Same layout as the chart's bar tooltip: colored indicator name, then the bolded
             // value title followed by the value (e.g. "OHLC: Close 1.09772").
@@ -267,11 +359,16 @@ export class ChartGrid extends Gfx.Object3D
 
     /**
      * Construtor.
+     *
+     * @param chart The chart the grid belongs to.
+     * @param pane The pane the grid draws. The grid is moved to the pane's vertical offset, so its
+     * geometry and labels stay in pane-local coordinates.
      */
-    public constructor(chart: Chart) {
+    public constructor(chart: Chart, pane: ChartPane) {
         super();
 
         this.chart = chart;
+        this.pane = pane;
 
         this.gfxGridLines.frustumCulled = false;
 
@@ -290,18 +387,18 @@ export class ChartGrid extends Gfx.Object3D
             return;
         }
 
-        const chart = this.chart;
-        const bbox = chart.getBBox();
-        const chartWidth  = this.chart.chartWidth;
-        const chartHeight = this.chart.chartHeight;
+        const pane = this.pane;
+        const bbox = pane.getLocalBBox();
+        const chartWidth  = pane.width;
+        const chartHeight = pane.height;
 
         if (!Number.isFinite(chartWidth) || !Number.isFinite(chartHeight) || chartWidth <= 0 || chartHeight <= 0)
             return;
 
-        const numLinesHorizontal = this.chart.maxHorizontalLines;
+        const numLinesHorizontal = pane.maxHorizontalLines;
         const verticalLinePositions = this.getVerticalLinePositions();
         const numLinesVertical   = verticalLinePositions.length;
-        const lastPriceLines     = this.chart.lastPriceLines;
+        const lastPriceLines     = pane.lastPriceLines;
         const numLines           = numLinesVertical + numLinesHorizontal + lastPriceLines.length;
 
         const lineDistanceHorizontal = chartHeight / numLinesHorizontal;
@@ -329,7 +426,7 @@ export class ChartGrid extends Gfx.Object3D
         if (!this.gfxPositionBuffer)
             return;
 
-        let shiftY = this.chart.scrollY % lineDistanceHorizontal;
+        let shiftY = this.pane.scrollY % lineDistanceHorizontal;
 
         if (shiftY < 0)
             shiftY += lineDistanceHorizontal;
@@ -533,10 +630,10 @@ export class ChartGrid extends Gfx.Object3D
      * price indicator show the 0..100 indicator value instead.
      */
     private formatHorizontalLabel(worldY: number): string {
-        if (this.chart.hasPriceIndicator)
-            return this.chart.worldYToPrice(worldY).toFixed(this.chart.priceDigits);
+        if (this.pane.hasPriceSeries)
+            return this.pane.worldYToValue(worldY).toFixed(this.pane.priceDigits);
 
-        return (worldY / this.chart.chartHeight * 100).toFixed(2);
+        return this.pane.worldYToValue(worldY).toFixed(2);
     }
 
     /**
@@ -544,7 +641,7 @@ export class ChartGrid extends Gfx.Object3D
      */
     public updateLabels(): void {
         // Ensuring capacity for the horizontal line labels on the left and right side of the chart.
-        for (let i = this.labelsHorizontalLinesLeftDOM.childElementCount; i <= this.chart.maxHorizontalLines; i++) {
+        for (let i = this.labelsHorizontalLinesLeftDOM.childElementCount; i <= this.pane.maxHorizontalLines; i++) {
             let labelLeft = document.createElement('div');
             let labelRight = document.createElement('div');
             this.setLabelStyle(labelLeft, 'horizontal-left');
@@ -555,7 +652,7 @@ export class ChartGrid extends Gfx.Object3D
         }
 
         // Removing excessive horizontal line labels on the left and right side of the chart.
-        while (this.labelsHorizontalLinesLeftDOM.childElementCount > this.chart.maxHorizontalLines) {
+        while (this.labelsHorizontalLinesLeftDOM.childElementCount > this.pane.maxHorizontalLines) {
             let label = this.labelsHorizontalLinesLeftDOM.lastChild;
             if (label && label.parentElement) {
                 label.parentElement.removeChild(label);
@@ -587,7 +684,7 @@ export class ChartGrid extends Gfx.Object3D
         }
 
         // Ensuring capacity for the last-price labels of each price indicator.
-        const numLastPriceLabels = this.chart.lastPriceLines.length;
+        const numLastPriceLabels = this.pane.lastPriceLines.length;
 
         for (let i = this.labelsLastPriceDOM.childElementCount; i < numLastPriceLabels; i++) {
             const label = document.createElement('div');
@@ -637,18 +734,18 @@ export class ChartGrid extends Gfx.Object3D
             RendererRenderPass.Current!.renderer.container!.appendChild(this.labelsDOM);
         }
 
-        const bbox = this.chart.getBBox();
+        const bbox = this.pane.getLocalBBox();
 
         const clientWidth = this.labelsDOM.clientWidth;
         const clientHeight = this.labelsDOM.clientHeight;
 
         // Using the same (unzoomed) line spacing and scroll remainder as layoutGridLines() so the
         // labels line up exactly with the rendered grid lines.
-        const chartHeight = this.chart.chartHeight;
-        const numLinesHorizontal = this.chart.maxHorizontalLines;
+        const chartHeight = this.pane.height;
+        const numLinesHorizontal = this.pane.maxHorizontalLines;
         const lineDistanceHorizontal = chartHeight / numLinesHorizontal;
 
-        let shiftY = this.chart.scrollY % lineDistanceHorizontal;
+        let shiftY = this.pane.scrollY % lineDistanceHorizontal;
         if (shiftY < 0)
             shiftY += lineDistanceHorizontal;
 
@@ -657,7 +754,7 @@ export class ChartGrid extends Gfx.Object3D
         // Reversing that offset (rather than deriving it from the on-screen, sliding `y`) is what
         // keeps a label's value fixed while it slides, only stepping once scrollY has advanced a
         // full line distance — i.e. exactly when a new line takes its place.
-        const scrolledLevels = Math.floor(this.chart.scrollY / lineDistanceHorizontal + 1e-9);
+        const scrolledLevels = Math.floor(this.pane.scrollY / lineDistanceHorizontal + 1e-9);
 
         // Position horizontal labels on the left and right sides of the chart.
         for (let i = 0; i < numLinesHorizontal; i++) {
@@ -669,20 +766,13 @@ export class ChartGrid extends Gfx.Object3D
             // Fade out the label as it approaches the top or bottom edge of the chart, same as the grid lines.
             const distToEdgeY = Math.min(y - bbox.min.y, bbox.max.y - y);
 
-            const labelAlpha = this.computeEdgeFadeAlphaLabels(distToEdgeY, this.chart.initialHorizontalLineDistance);
+            const labelAlpha = this.computeEdgeFadeAlphaLabels(distToEdgeY, this.pane.initialHorizontalLineDistance);
 
             // The real price at this line's absolute level, fixed until scrolling overflows a full line distance.
             const price = this.formatHorizontalLabel(bbox.min.y + (i - scrolledLevels) * lineDistanceHorizontal);
 
-            // Without a price indicator there is no price axis, so the horizontal labels are hidden.
-            if (!this.chart.hasPriceIndicator) {
-                this.applyLabelState(labelLeft, 0, 0, 0, false, '');
-                this.applyLabelState(labelRight, 0, 0, 0, false, '');
-                continue;
-            }
-
             this._tempVector.set(bbox.min.x, y, 0);
-            this._tempVector.applyMatrix4(this.chart.matrixWorld);
+            this._tempVector.applyMatrix4(this.matrixWorld);
             this._tempVector.project(RendererRenderPass.Current!.camera!.native);
 
             if (this._tempVector.z <= 1)
@@ -697,7 +787,7 @@ export class ChartGrid extends Gfx.Object3D
             }
 
             this._tempVector.set(bbox.max.x, y, 0);
-            this._tempVector.applyMatrix4(this.chart.matrixWorld);
+            this._tempVector.applyMatrix4(this.matrixWorld);
             this._tempVector.project(RendererRenderPass.Current!.camera!.native);
 
             if (this._tempVector.z <= 1)
@@ -714,6 +804,7 @@ export class ChartGrid extends Gfx.Object3D
 
         // Position vertical labels on the top and bottom sides of the chart.
         // Uses the exact same positions as layoutGridLines(), so labels always sit on their lines.
+        // Every pane shows the time axis under itself, so each grid can be read on its own.
         const verticalLinePositions = this.getVerticalLinePositions();
 
         for (let i = 0; i < verticalLinePositions.length; i++) {
@@ -731,7 +822,7 @@ export class ChartGrid extends Gfx.Object3D
             const dateText = ChartGrid.formatDate(verticalLinePositions[i].timeMs);
 
             this._tempVector.set(effectiveX, bbox.min.y, 0);
-            this._tempVector.applyMatrix4(this.chart.matrixWorld);
+            this._tempVector.applyMatrix4(this.matrixWorld);
             this._tempVector.project(RendererRenderPass.Current!.camera!.native);
 
             if (this._tempVector.z <= 1)
@@ -770,7 +861,7 @@ export class ChartGrid extends Gfx.Object3D
      * wires up their hover tooltip.
      */
     private updateLastPriceLabels(bbox: Gfx.Box3, clientWidth: number, clientHeight: number): void {
-        const lastPriceLines = this.chart.lastPriceLines;
+        const lastPriceLines = this.pane.lastPriceLines;
 
         // The tooltip is only attached once, and only when there is something to hover.
         if (lastPriceLines.length > 0 && !this.lastPriceHoverAttached) {
@@ -791,12 +882,12 @@ export class ChartGrid extends Gfx.Object3D
 
             // The label follows the line, which includes the vertical scroll.
             this._tempVector.set(bbox.max.x, line.worldY, 0);
-            this._tempVector.applyMatrix4(this.chart.matrixWorld);
+            this._tempVector.applyMatrix4(this.matrixWorld);
             this._tempVector.project(RendererRenderPass.Current!.camera!.native);
 
             const visible = this._tempVector.z <= 1 && line.worldY >= bbox.min.y && line.worldY <= bbox.max.y;
             const colorCss = `#${line.color.toString(16).padStart(6, '0')}`;
-            const text = `<span style="color:${colorCss}">${ChartGrid.escapeHtml(this.chart.getIndicatorDisplayName(line))}</span>&nbsp;${line.value.toFixed(this.chart.priceDigits)}`;
+            const text = `<span style="color:${colorCss}">${ChartGrid.escapeHtml(this.chart.getIndicatorDisplayName(line))}</span>&nbsp;${line.value.toFixed(this.pane.priceDigits)}`;
 
             if (visible) {
                 const screenX = (this._tempVector.x + 1) * 0.5 * clientWidth;
@@ -846,9 +937,9 @@ export class ChartGrid extends Gfx.Object3D
         if (!this.gfxPositionBuffer || !this.gfxColorBuffer)
             return;
 
-        const bbox          = this.chart.getBBox();
+        const bbox          = this.pane.getLocalBBox();
         const fadeDistanceV = this.chart.initialVerticalLineDistance;
-        const fadeDistanceH = this.chart.initialHorizontalLineDistance;
+        const fadeDistanceH = this.pane.initialHorizontalLineDistance;
         const drawCount     = this.gfxGridLines.geometry.drawRange.count;
         const vertexCount   = this.gfxGridLines.geometry.drawRange.start + drawCount;
 
@@ -886,8 +977,8 @@ export class ChartGrid extends Gfx.Object3D
 
         // Last-price lines are drawn after the horizontal and vertical grid lines. They use the
         // indicator's own color and are never faded, so they stay readable at the chart edges.
-        const lastPriceLines = this.chart.lastPriceLines;
-        const lastPriceStartVertex = (this.chart.maxHorizontalLines + this.getVerticalLinePositions().length) * 2;
+        const lastPriceLines = this.pane.lastPriceLines;
+        const lastPriceStartVertex = (this.pane.maxHorizontalLines + this.getVerticalLinePositions().length) * 2;
 
         for (let i = 0; i < lastPriceLines.length; i++) {
             const vi = lastPriceStartVertex + i * 2;

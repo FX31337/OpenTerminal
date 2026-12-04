@@ -39,6 +39,28 @@ export interface AppRoamingStateChart {
      * disabled in that state, except that the hovered indicator is also shown at full opacity.
      */
     isolatedIndicator?: string | null;
+    /**
+     * The vertically stacked grids of the chart, topmost first.
+     *
+     * The first pane always exists and holds the price indicators. Every further pane holds
+     * indicators that use another value range (e.g. RSI or MACD), so they get their own value
+     * window instead of being squeezed into the price axis. Missing on charts saved before panes
+     * existed, so it is normalized to a single pane when the chart is mounted.
+     *
+     * The order is the order the grids are stacked in, so dragging a grid to a new position in the
+     * stack is persisted here.
+     */
+    panes?: {
+        uuid: string;
+    }[];
+    /**
+     * UUID of the pane that holds the price indicators.
+     *
+     * The price pane is the one the chart was created with and it never changes, even when the
+     * grids are reordered. Missing on charts saved before the stack could be reordered, where the
+     * price pane was always the first one.
+     */
+    pricePane?: string;
     indicators: {
         uuid: string;
         typeId: string;
@@ -91,6 +113,14 @@ export interface AppRoamingStateChart {
          * roaming state, so the layout survives a page reload.
          */
         collapsed?: boolean;
+        /**
+         * UUID of the pane (grid) the indicator is drawn in.
+         *
+         * Missing means the chart's price pane, which is what a chart saved before panes existed
+         * expects. Indicators that are not price indicators are moved to their own pane when they
+         * are added, so they are not squeezed into the price axis.
+         */
+        pane?: string;
     }[];
 }
 

@@ -139,9 +139,17 @@
             
             <div class="flex flex-row flex-1 min-h-0">
                 
-                <div class="col">
+                <div class="col relative">
                     
                     <VCanvas3D ref="canvas" :loading="isChartRunning" />
+
+                    <VChartPaneOverlay
+                        :charts="charts"
+                        :canvas="canvas"
+                        :dragging="dragState.chartId !== null"
+                        @drop-indicator="onDropIndicatorOnPane"
+                        @insert-indicator="onInsertIndicatorOnPane"
+                    />
                     
                 </div>
 
@@ -247,8 +255,8 @@
                                                 @dragleave="onIndicatorDragLeave(chart.uuid, indicatorIndex)"
                                                 @drop.prevent="onIndicatorDrop(chart.uuid, indicatorIndex, $event)"
                                                 @dragend="onIndicatorDragEnd"
-                                                @mouseenter="setIndicatorHighlight(chart.uuid, indicator.uuid)"
-                                                @mouseleave="setIndicatorHighlight(chart.uuid, null)"
+                                                @mouseenter="setIndicatorOutline(chart.uuid, indicator.uuid)"
+                                                @mouseleave="setIndicatorOutline(chart.uuid, null)"
                                             >
                                                 <div class="indicator-type flex flex-row flex-1 px-1.5 py-1.5">
                                                     <span
@@ -516,18 +524,19 @@
 
     import { AppLocalStateChart } from "./api/data/AppLocalState";
     import { Chart } from "./api/rendering/objects/Chart";
+    import { type ChartPane } from "./api/rendering/objects/ChartPane";
     import { Runner } from "./api/tester/Runner";
     import VMenu from './components/menu/VMenu.vue';
     import VMenuGroup from './components/menu/VMenuGroup.vue';
     import VMenuItem from './components/menu/VMenuItem.vue';
     import VCanvas3D from './components/rendering/VCanvas3D.vue';
+    import VChartPaneOverlay from './components/rendering/VChartPaneOverlay.vue';
     import VOPFSExplorer from './components/data/opfs/VOPFSExplorer.vue';
     import VTicksUpload from './components/data/VTicksUpload.vue';
     import { ElDivider, ElIcon, ElPopover, ElColorPicker } from "element-plus";
     import VPopUp from "./components/menu/VPopUp.vue";
     import { type ComponentInstance } from "vue";
     import { markRaw } from "vue";
-    import { ChartGrid } from "./api/rendering/objects/ChartGrid";
     import { Series } from "./api/rendering/objects/Series";
     import { ChartObjectManipulator } from "./api/rendering/plugins/chart/ChartObjectManipulator";
     import { JsonTreeView } from 'json-tree-view-vue3';
@@ -561,6 +570,7 @@
     @Component({
         components: {
             VCanvas3D,
+            VChartPaneOverlay,
             VOPFSExplorer,
             VTicksUpload,
             VMenu,
@@ -1243,6 +1253,7 @@
                     uuid: crypto.randomUUID(),
                     title: 'Untitled Chart',
                     timeframe: normalizeAppTimeframe(undefined),
+                    panes: [{ uuid: crypto.randomUUID() }],
                     indicators: []
                 };
 
@@ -1251,8 +1262,84 @@
 
             chart.uuid = config.uuid;
 
+            // Charts saved before panes existed have none, so they get a single price pane.
+            if (!Array.isArray(config.panes) || config.panes.length === 0)
+                config.panes = [{ uuid: crypto.randomUUID() }];
+
+            // The price pane is the one the chart was created with. Charts saved before the stack
+            // could be reordered always have it first, so that is the fallback.
+            const pricePaneUuid = config.pricePane ?? config.panes[0].uuid;
+
+            config.pricePane = pricePaneUuid;
+            chart.pricePane.uuid = pricePaneUuid;
+
+            // The chart is created with the price pane already; the persisted ones are added on
+            // top of it.
+            for (const pane of config.panes) {
+                if (pane.uuid === pricePaneUuid)
+                    continue;
+
+                chart.addPane(pane.uuid);
+            }
+
+            // `addPane()` appends, so the stack is reordered to the saved order afterwards.
+            this.applyPaneOrder(chart, config.panes);
+
+            // The chart's own 3D buttons change its panes directly, so the roaming state has to
+            // follow them — otherwise the grid would disappear on the next run or undo.
+            chart.onPaneAdded = (paneId: string) => {
+                const chartConfig = this.$roamingState.charts.find(candidate => candidate.uuid === chart.uuid);
+
+                if (!chartConfig)
+                    return;
+
+                if (!Array.isArray(chartConfig.panes))
+                    chartConfig.panes = [{ uuid: chart.pricePane.uuid }];
+
+                if (!chartConfig.panes.some(pane => pane.uuid === paneId))
+                    chartConfig.panes.push({ uuid: paneId });
+            };
+
+            chart.onPaneRemoved = (paneId: string) => {
+                const chartConfig = this.$roamingState.charts.find(candidate => candidate.uuid === chart.uuid);
+
+                if (!chartConfig)
+                    return;
+
+                if (Array.isArray(chartConfig.panes))
+                    chartConfig.panes = chartConfig.panes.filter(pane => pane.uuid !== paneId);
+
+                // Indicators of the removed grid fall back to the price grid.
+                for (const indicator of chartConfig.indicators) {
+                    if (indicator.pane === paneId)
+                        delete indicator.pane;
+                }
+
+                // The price grid can be removed too, so the persisted price pane has to follow the
+                // grid the chart promoted to take over its role.
+                if (chartConfig.pricePane === paneId)
+                    chartConfig.pricePane = chart.pricePane.uuid;
+            };
+
+            // Dragging a grid by its title strip reorders the stack, so the roaming state has to
+            // follow the chart's pane order — otherwise the order would reset on the next run.
+            chart.onPanesReordered = () => {
+                const chartConfig = this.$roamingState.charts.find(candidate => candidate.uuid === chart.uuid);
+
+                if (!chartConfig)
+                    return;
+
+                // Detached panes are a transient visual state, but they still have to stay in the
+                // state — otherwise the next sync would remove them. They are appended after the
+                // stacked ones, which is where they land when they are attached again.
+                const stacked = chart.panes.filter(pane => !pane.detached);
+                const detached = chart.panes.filter(pane => pane.detached);
+
+                chartConfig.panes = [...stacked, ...detached].map(pane => ({ uuid: pane.uuid }));
+            };
+
             // Adding default local state for the chart.
-            this.$localState.mounted(chart, new ChartGrid(chart), config);
+            this.$localState.mounted(chart, config);
 
             console.log(`Mounted chart with UUID: ${chart.uuid}`, config);
 
@@ -1352,16 +1439,307 @@
                 // Colors already taken by the chart's other indicators, so the new one stands out.
                 const usedColors = chart.indicators.flatMap(indicator => this.getIndicatorColors(indicator));
 
+                // A range indicator (e.g. RSI or MACD) does not belong on the price axis, so it
+                // gets a grid of its own underneath the price grid.
+                const pane = this.getIndicatorValueRange(indicatorTypeId) === 'range'
+                    ? this.ensureRangePane(chart)
+                    : this.getPricePaneUuid(chart);
+
                 chart.indicators.push({
                     uuid: crypto.randomUUID(),
                     typeId: indicatorTypeId,
                     name: indicatorTypeId,
                     config: config ?? JSON.parse(JSON.stringify(this.$settings.indicators.find(ind => ind.typeId === indicatorTypeId)?.defaultConfig)),
                     visible: true,
+                    pane,
                     // One random color per value, so every line of the indicator is distinct.
                     colors: randomIndicatorColors(getIndicatorColorCount(indicatorTypeId), usedColors)
                 });
             }
+        }
+
+        /**
+         * Returns whether an indicator's values are prices or a bounded range.
+         *
+         * Range indicators are drawn on their own grid, price indicators on the price grid.
+         */
+        public getIndicatorValueRange(typeId: string): 'price' | 'range' {
+            return this.$settings.indicators.find(indicator => indicator.typeId === typeId)?.valueRange ?? 'price';
+        }
+
+        /**
+         * Returns the UUID of the chart's price pane.
+         *
+         * The price pane is not necessarily the first one in the stack, because the grids can be
+         * reordered by dragging their title strips. The live chart is consulted before the
+         * persisted list, so a grid inserted above the price grid is never mistaken for it.
+         *
+         * A persisted UUID that no longer exists in the pane list is ignored, so a stale value
+         * cannot point the price pane at a grid that was removed.
+         */
+        private getPricePaneUuid(
+            chart: { panes?: { uuid: string }[]; pricePane?: string },
+            liveChart?: Chart
+        ): string | undefined {
+            const panes = chart.panes ?? [];
+            const exists = (uuid: string | undefined): uuid is string =>
+                !!uuid && panes.some(pane => pane.uuid === uuid);
+
+            if (exists(chart.pricePane))
+                return chart.pricePane;
+
+            const liveUuid = liveChart?.pricePane?.uuid;
+
+            if (exists(liveUuid))
+                return liveUuid;
+
+            return panes[0]?.uuid;
+        }
+
+        /**
+         * Reorders the chart's Three.js panes to match the given persisted order.
+         *
+         * Panes that are not part of the persisted list (e.g. a grid that was just detached) keep
+         * their relative position at the end.
+         */
+        private applyPaneOrder(chart: Chart, panes: { uuid: string }[]): void {
+            const ordered: ChartPane[] = [];
+
+            for (const pane of panes) {
+                const match = chart.panes.find(candidate => candidate.uuid === pane.uuid);
+
+                if (match && !ordered.includes(match))
+                    ordered.push(match);
+            }
+
+            for (const pane of chart.panes) {
+                if (!ordered.includes(pane))
+                    ordered.push(pane);
+            }
+
+            chart.panes = ordered;
+            chart.layoutPanes();
+        }
+
+        /**
+         * Returns the first pane of the chart that holds range indicators, creating one when the
+         * chart has none yet.
+         *
+         * The price pane is never reused, so a range indicator is never squeezed into the price
+         * axis.
+         */
+        private ensureRangePane(chart: { panes?: { uuid: string }[]; pricePane?: string; indicators: { pane?: string; typeId: string }[] }): string {
+            if (!Array.isArray(chart.panes) || chart.panes.length === 0)
+                chart.panes = [{ uuid: crypto.randomUUID() }];
+
+            const pricePane = this.getPricePaneUuid(chart);
+
+            // A pane that already holds a range indicator is reused, so adding a second oscillator
+            // does not create a grid per indicator.
+            for (const pane of chart.panes) {
+                if (pane.uuid === pricePane)
+                    continue;
+
+                const holdsRangeIndicator = chart.indicators.some(indicator =>
+                    indicator.pane === pane.uuid && this.getIndicatorValueRange(indicator.typeId) === 'range'
+                );
+
+                if (holdsRangeIndicator)
+                    return pane.uuid;
+            }
+
+            const pane = { uuid: crypto.randomUUID() };
+
+            chart.panes.push(pane);
+
+            return pane.uuid;
+        }
+
+        /**
+         * Adds an empty grid underneath the chart's existing grids.
+         */
+        public addChartPane(chartId: string): void {
+            const chart = this.$roamingState.charts.find(chart => chart.uuid === chartId);
+
+            if (!chart)
+                return;
+
+            if (!Array.isArray(chart.panes) || chart.panes.length === 0)
+                chart.panes = [{ uuid: crypto.randomUUID() }];
+
+            chart.panes.push({ uuid: crypto.randomUUID() });
+
+            this.syncChartPanes(chartId);
+        }
+
+        /**
+         * Removes one of the chart's grids.
+         *
+         * Any grid can be removed, but a chart always needs at least one, so the last remaining
+         * grid cannot be removed. Indicators drawn in the removed grid move back to the price grid
+         * instead of disappearing, and the price grid itself is replaced by another one when it is
+         * the grid that was removed.
+         */
+        public removeChartPane(chartId: string, paneId: string): void {
+            const chart = this.$roamingState.charts.find(chart => chart.uuid === chartId);
+
+            if (!chart || !Array.isArray(chart.panes))
+                return;
+
+            // A chart always needs at least one grid.
+            if (chart.panes.length <= 1)
+                return;
+
+            const index = chart.panes.findIndex(pane => pane.uuid === paneId);
+
+            if (index < 0)
+                return;
+
+            chart.panes.splice(index, 1);
+
+            for (const indicator of chart.indicators) {
+                if (indicator.pane === paneId)
+                    delete indicator.pane;
+            }
+
+            // The price grid can be removed too, so the persisted price pane has to point at a grid
+            // that still exists. A grid that already holds price indicators is preferred, so the
+            // price axis keeps its scale.
+            if (chart.pricePane === paneId) {
+                const holdsPrice = (paneUuid: string) => chart.indicators.some(indicator =>
+                    indicator.pane === paneUuid && this.getIndicatorValueRange(indicator.typeId) === 'price'
+                );
+
+                chart.pricePane = (chart.panes.find(pane => holdsPrice(pane.uuid)) ?? chart.panes[0]).uuid;
+            }
+
+            this.syncChartPanes(chartId);
+        }
+
+        /**
+         * Reconciles the chart's Three.js panes with the roaming state and re-runs the chart, so
+         * the series are redistributed over the new set of grids.
+         */
+        private syncChartPanes(chartId: string): void {
+            const chartConfig = this.$roamingState.charts.find(chart => chart.uuid === chartId);
+            const chart = this.$localState.charts[chartId]?.threejs.chart;
+
+            if (!chartConfig || !chart)
+                return;
+
+            const panes = chartConfig.panes ?? [];
+
+            // Dropping the panes that no longer exist in the roaming state.
+            for (const pane of [...chart.panes]) {
+                if (panes.some(candidate => candidate.uuid === pane.uuid))
+                    continue;
+
+                chart.removePane(pane.uuid);
+            }
+
+            // Adding the panes that were created in the roaming state. The persisted order is
+            // applied below, so appending them here is enough.
+            for (const pane of panes) {
+                if (chart.panes.some(candidate => candidate.uuid === pane.uuid))
+                    continue;
+
+                chart.addPane(pane.uuid);
+            }
+
+            // The price pane is created by the chart itself, so its UUID has to follow the state.
+            const pricePaneUuid = this.getPricePaneUuid(chartConfig, chart);
+
+            if (pricePaneUuid && chart.pricePane && chart.pricePane.uuid !== pricePaneUuid) {
+                // A pane that was created from the state may already hold the price pane's UUID,
+                // so it is dropped instead of leaving two panes with the same identifier.
+                const duplicate = chart.panes.find(pane => pane !== chart.pricePane && pane.uuid === pricePaneUuid);
+
+                if (duplicate)
+                    chart.removePane(duplicate.uuid);
+
+                chart.pricePane.uuid = pricePaneUuid;
+            }
+
+            // The persisted price pane is remembered, so a later reorder keeps pointing at it.
+            if (pricePaneUuid)
+                chartConfig.pricePane = pricePaneUuid;
+
+            // The persisted order is authoritative, because the grids can be reordered.
+            this.applyPaneOrder(chart, panes);
+
+            chart.setPaneAssignments(this.getPaneAssignments(chartConfig));
+        }
+
+        /**
+         * Builds the indicator-to-pane map the chart uses to distribute its series.
+         */
+        private getPaneAssignments(chartConfig: { indicators: { uuid: string; pane?: string }[] }): Record<string, string> {
+            const assignments: Record<string, string> = {};
+
+            for (const indicator of chartConfig.indicators) {
+                if (indicator.pane)
+                    assignments[indicator.uuid] = indicator.pane;
+            }
+
+            return assignments;
+        }
+
+        /**
+         * Moves an indicator to another grid of its chart.
+         *
+         * @param chartId UUID of the chart the indicator belongs to.
+         * @param indicatorId UUID of the indicator to move.
+         * @param paneId UUID of the target grid, or `null` for the price grid.
+         */
+        public moveIndicatorToPane(chartId: string, indicatorId: string, paneId: string | null): void {
+            const chartConfig = this.$roamingState.charts.find(chart => chart.uuid === chartId);
+            const indicator = chartConfig?.indicators.find(indicator => indicator.uuid === indicatorId);
+
+            if (!chartConfig || !indicator)
+                return;
+
+            const pricePane = this.getPricePaneUuid(chartConfig);
+
+            if (!paneId || paneId === pricePane)
+                delete indicator.pane;
+            else
+                indicator.pane = paneId;
+
+            this.syncChartPanes(chartId);
+        }
+
+        /**
+         * Moves the dragged indicator into a new grid created at the position it was dropped on.
+         *
+         * Dropping an indicator between two grids (or above the first / below the last one) is how
+         * a new grid is created for it, so the indicator lands exactly where the user dropped it
+         * instead of being appended to the bottom of the stack.
+         */
+        public onInsertIndicatorOnPane(payload: { chartId: string; index: number }): void {
+            const { chartId, index } = this.dragState;
+
+            this.onIndicatorDragEnd();
+
+            if (!chartId || chartId !== payload.chartId || index < 0)
+                return;
+
+            const chartConfig = this.$roamingState.charts.find(chart => chart.uuid === chartId);
+            const indicator = chartConfig?.indicators[index];
+
+            if (!chartConfig || !indicator)
+                return;
+
+            if (!Array.isArray(chartConfig.panes) || chartConfig.panes.length === 0)
+                chartConfig.panes = [{ uuid: crypto.randomUUID() }];
+
+            const pane = { uuid: crypto.randomUUID() };
+            const insertAt = Math.max(0, Math.min(payload.index, chartConfig.panes.length));
+
+            chartConfig.panes.splice(insertAt, 0, pane);
+
+            indicator.pane = pane.uuid;
+
+            this.syncChartPanes(chartId);
         }
 
         public removeIndicator(chartId: string, indicatorId: string): void {
@@ -1404,6 +1782,10 @@
             })
                 .then(() => chartLocalState.runner.test())
                 .then(() => {
+                    // Distribute the freshly created series over the chart's grids before anything
+                    // reads their value windows.
+                    this.syncChartPanes(chartId);
+
                     // Apply the persisted per-indicator visibility to the freshly created series.
                     this.applyIndicatorVisibility(chartId);
 
@@ -1654,6 +2036,8 @@
                 event.dataTransfer.effectAllowed = 'move';
                 // Firefox requires data to be set for the drag to start.
                 event.dataTransfer.setData('text/plain', String(index));
+                // The pane overlay reads this to know which indicator was dropped on a grid.
+                event.dataTransfer.setData('application/x-fx31337-indicator', JSON.stringify({ chartId, index }));
             }
         }
 
@@ -1702,6 +2086,26 @@
         }
 
         /**
+         * Moves the indicator that is currently being dragged into the grid it was dropped on.
+         */
+        public onDropIndicatorOnPane(payload: { chartId: string; paneId: string }): void {
+            const { chartId, index } = this.dragState;
+
+            this.onIndicatorDragEnd();
+
+            if (!chartId || chartId !== payload.chartId || index < 0)
+                return;
+
+            const chart = this.$roamingState.charts.find(chart => chart.uuid === chartId);
+            const indicator = chart?.indicators[index];
+
+            if (!indicator)
+                return;
+
+            this.moveIndicatorToPane(chartId, indicator.uuid, payload.paneId);
+        }
+
+        /**
          * Whether the given indicator's settings panel is collapsed.
          *
          * Indicators default to expanded, so a missing flag means expanded.
@@ -1721,19 +2125,18 @@
         }
 
         /**
-         * Highlights the given indicator while the user hovers its settings panel.
+         * Outlines the grid the given indicator is drawn in while the user hovers it in the
+         * configuration panel, so it is obvious which grid the indicator belongs to.
          *
-         * The hovered indicator keeps full opacity while every other indicator of the chart is
-         * faded, so the lines and bars being configured stand out from the rest of the chart.
-         * Passing `null` restores every indicator to full opacity.
+         * Passing `null` clears the outline.
          */
-        public setIndicatorHighlight(chartId: string, indicatorId: string | null): void {
+        public setIndicatorOutline(chartId: string, indicatorId: string | null): void {
             const chart = this.$localState.charts[chartId]?.threejs.chart;
 
             if (!chart)
                 return;
 
-            chart.setSeriesDimmed(indicatorId);
+            chart.setOutlinedIndicator(indicatorId);
         }
 
         /**

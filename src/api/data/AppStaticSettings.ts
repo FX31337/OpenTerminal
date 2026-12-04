@@ -13,6 +13,14 @@ export interface AppStaticSettingsType {
         ui: any;
         defaultConfig: any;
         /**
+         * Whether the indicator's values are prices (and therefore belong on the price axis) or a
+         * bounded range (e.g. 0..100), which gets its own grid.
+         *
+         * Mirrors the `value_range` the wasm indicator reports through `TesterIndicatorInfo`, so
+         * the UI can decide where a newly added indicator goes without running the chart first.
+         */
+        valueRange: 'price' | 'range';
+        /**
          * Titles of the indicator's values, in the exact order the values are emitted.
          *
          * The names follow the buffers MetaTrader exposes for the same indicator (e.g. Alligator
@@ -36,6 +44,7 @@ export const AppStaticSettings = {
             shift: 0
         },
         // MT4/MT5: single buffer, "RSI".
+        valueRange: 'range',
         valueTitles: [],
     },
     {
@@ -58,6 +67,7 @@ export const AppStaticSettings = {
             shift: 10
         },
         // MT4/MT5: single buffer, "MA".
+        valueRange: 'price',
         valueTitles: [],
     },
     {
@@ -73,6 +83,7 @@ export const AppStaticSettings = {
         },
         // The wasm indicator emits [close, open, high, low], but Chart.normalizeSeriesData()
         // reorders it into the renderer's [open, high, low, close] before anything reads it.
+        valueRange: 'price',
         valueTitles: ['Open', 'High', 'Low', 'Close'],
     },
     {
@@ -89,6 +100,7 @@ export const AppStaticSettings = {
         ui: VIndicatorConfig,
         defaultConfig: { ema_fast_period: 12, ema_slow_period: 26, signal_period: 9, applied_price: 'close', shift: 0 },
         // MT4/MT5: MAIN_LINE (0) then SIGNAL_LINE (1).
+        valueRange: 'range',
         valueTitles: ['MACD', 'Signal'],
     },
     {
@@ -106,6 +118,7 @@ export const AppStaticSettings = {
         ui: VIndicatorConfig,
         defaultConfig: { kperiod: 5, dperiod: 3, slowing: 3, ma_method: 'SMA', price_field: 'LOWHIGH', shift: 0 },
         // MT4/MT5: MAIN_LINE (0) is %K, SIGNAL_LINE (1) is %D.
+        valueRange: 'range',
         valueTitles: ['%K', '%D'],
     },
     {
@@ -115,6 +128,7 @@ export const AppStaticSettings = {
         ui: VIndicatorConfig,
         defaultConfig: { period: 14, shift: 0 },
         // MT4/MT5: single buffer, "WPR".
+        valueRange: 'range',
         valueTitles: [],
     },
     {
@@ -131,6 +145,7 @@ export const AppStaticSettings = {
         ui: VIndicatorConfig,
         defaultConfig: { jaw_period: 13, jaw_shift: 8, teeth_period: 8, teeth_shift: 5, lips_period: 5, lips_shift: 3, ma_method: 'SMMA', applied_price: 'close', shift: 0 },
         // MT4/MT5: GATORJAW_LINE (0), GATORTEETH_LINE (1), GATORLIPS_LINE (2).
+        valueRange: 'price',
         valueTitles: ['Jaw', 'Teeth', 'Lips'],
     },
     {
@@ -141,6 +156,7 @@ export const AppStaticSettings = {
         ui: VIndicatorConfig,
         defaultConfig: { period: 20, deviation: 2, bshift: 0, applied_price: 'open', shift: 0 },
         // MT4/MT5: BASE_LINE (0), UPPER_BAND (1), LOWER_BAND (2).
+        valueRange: 'price',
         valueTitles: ['Base', 'Upper', 'Lower'],
     },
     {
@@ -152,6 +168,7 @@ export const AppStaticSettings = {
         ui: VIndicatorConfig,
         defaultConfig: { ma_period: 13, ma_shift: 0, ma_method: 'SMA', applied_price: 'open', deviation: 0.02, shift: 0 },
         // MT4/MT5: UPPER_LINE (0), LOWER_LINE (1).
+        valueRange: 'price',
         valueTitles: ['Upper', 'Lower'],
     },
     {
@@ -161,6 +178,7 @@ export const AppStaticSettings = {
         ui: VIndicatorConfig,
         defaultConfig: { method: 'CLASSIC', shift: 0 },
         // BarOHLC::GetPivots() fills PP, R1-R4, S1-S4 in this order.
+        valueRange: 'price',
         valueTitles: ['PP', 'R1', 'R2', 'R3', 'R4', 'S1', 'S2', 'S3', 'S4'],
     },
     {
@@ -170,6 +188,7 @@ export const AppStaticSettings = {
         ui: VIndicatorConfig,
         defaultConfig: { step: 0.02, max: 0.2, shift: 0 },
         // MT4/MT5: single buffer, "SAR".
+        valueRange: 'price',
         valueTitles: ['SAR'],
     },
     {
@@ -179,7 +198,9 @@ export const AppStaticSettings = {
         ui: VIndicatorConfig,
         defaultConfig: { mode_1: 0, shift_1: 0, shift: 0 },
         // Universal passes a single mode of its data source through, so the value has no
-        // indicator-specific name of its own.
+        // indicator-specific name of its own. Its range follows the source, so it is treated as a
+        // price indicator and lands on the price grid.
+        valueRange: 'price',
         valueTitles: [],
     }]
 } as AppStaticSettingsType;
