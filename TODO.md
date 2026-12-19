@@ -249,3 +249,95 @@ We also need to add `New project` menu item to the `App` menu. It should clear t
 In the `Runner.execute()` method we have hardcoded timeframe, i.e. M1. We need to provide a way for user to select a timeframe for the chart under `Ticks` selection and for each of the indicators in the chart. I.e. user could select `Same as chart` time-frame or override the time-frame selected for chart. We then send time-frames for all indicators to the `Runner` class via `AppRoamingStateChart` indicator's options. Then in the `Runner.execute()` we instantiate all required time-frames and attach them to the instantiated indicators.
 
 **Done.** `AppRoamingStateChart.timeframe` holds the chart's time-frame and each indicator has an optional `timeframe` override (`undefined` = "Same as chart"). `Runner.execute()` creates one `lib.indicators.Tf` per distinct time-frame, all fed by the single `TickProvider`, and attaches the matching one to each indicator. The chart's timeline is anchored on the series running on the chart's own time-frame, and `Series.rowAtTime()` lets a coarser-time-frame indicator cover every bar of its interval.
+
+## Colors of indicators and their lines
+
+Currently, when user adds new indicator then we assign a new color from the color swatches and use it to display its line. This works for when indicator is single valued. The problems we now have:
+- We can't change the color of the indicator
+- We can't change the color of the indicator's values' lines
+What we need to do is to display more "bullets"/spheres before indicator name in the "Charts" panel. Each sphere should have its own randomized color.
+Also, we need to provide user a way to change the color, e.g. by clicking right mouse button, so user could select the color. We could use ElementPlus ColorPicker for that.
+When user adds new indicator then we randomize color for each of its value.
+Note that we need colors that are distinct and plausible to the user.
+
+**Done.** `src/api/data/IndicatorColors.ts` holds the palette and the color helpers. Each
+indicator now stores `colors: string[]` in the roaming state (one entry per value it draws), and the
+Charts panel shows one bullet per value. Left-clicking a bullet still toggles the indicator's
+visibility; right-clicking opens a popover with the palette swatches and an `ElColorPicker` for a
+custom color. Adding an indicator randomizes a distinct color for each of its values, skipping
+the colors already used by the chart's other indicators. Indicators saved with the old single
+`color` field are migrated on load (the old auto-assigned colors are replaced by palette colors).
+Candlestick indicators (OHLC, Heiken Ashi) get a single bullet, because their bars are colored by the
+bull/bear relationship; that color is used by their last-price line and tooltip entry. The hover
+tooltip now colors every value with its own line color.
+
+## Canvas manipulation by mouse
+
+Currently canvas reacts on the mouse clicks/movement also when mouse is outside the canvas. We need to fix that, so the canvas will only allow operations like orbit/movement/zoom/mouse scroll only if mouse/pointer is over the canvas.
+
+**Done.** `Renderer.isPointerOver` tracks `pointerenter`/`pointerleave` on the renderer's container
+(bound once in `setContainer()`). `CameraMovement` and `ChartObjectManipulator` now bail out of
+their `mousemove` handlers when the pointer is not over the canvas, so orbiting, panning, chart
+scrolling and bar hovering no longer react to the side panel. `CameraMovement.moveCamera()` also
+returns early, so WASD stops flying the camera once the pointer leaves, and
+`ChartObjectManipulator.handleKeyDown()` returns before its zoom/`Home` handling so `+`, `-`, `0`
+and `Home` only apply over the canvas. `mousedown` and `wheel` were already canvas-scoped.
+
+## Chart scrolling keybinding change
+
+Currently we are able to scroll chart horizontally using mouse wheel. We want to change that behavior into scrolling via mouse push and drag, the same way as we scroll vertically.
+
+Let the mouse wheel scolled up zooms the chart in and mouse wheel scrolled down zooms the chart out.
+
+**Done.** The mouse wheel no longer scrolls the chart — it zooms it. `ChartObjectManipulator.handleWheel()`
+turns the wheel delta into a zoom factor (`Chart.ZOOM_WHEEL_FACTOR` per notch, applied exponentially so
+trackpads stay smooth) and calls the new `Chart.zoomBy(factor, anchorFraction)`, which keeps the bar under
+the cursor fixed on screen instead of growing the chart around its centre. Wheel up zooms in, wheel down
+zooms out; the zoom is clamped to `Chart.MIN_ZOOM`..`Chart.MAX_ZOOM` by the `zoom` setter and
+`Chart.clampZoom()`, which the `+`/`-`/`=` shortcuts now use too.
+
+Horizontal scrolling is now done by dragging with the left mouse button, exactly like the vertical
+scrolling already worked: `handleMouseMove()` converts the pointer's pixel delta into world units with the
+new `getWorldPerPixel()` (derived from the chart's projected size, so it stays correct at any zoom or
+viewport size) and applies it to both axes via `Chart.scrollTo(..., snap = true)`, so the chart follows the
+cursor without the smooth-scroll lag.
+
+Supporting changes in `Chart`: `barStep` (unzoomed bar spacing) and `worldPerBar` (`barStep * zoom`) are now
+the single source of truth for the bar layout, `verticalLineDistance` returns `worldPerBar`, and the chart's
+bounding-box width is derived from `numInitialBars` so zooming changes how many bars fit into the same
+world-space width instead of resizing the chart. `Series.updateLines()` also no longer writes `NaN`
+positions for bars without values (which made three.js fail to compute the geometry's bounding sphere when
+zooming out past the data).
+
+## Vertical and horizontal labels
+
+Currently we have a system that decides a step in which prices are presented on the left and right size of the chart.
+However, this is hard to understand by the user, because prices are not rounded, e.g., 1.09956, 1.09942.
+Depending on the digits of the symbol indicator data provides we need to round the prices in such a way that is human friendly, e.g.:
+For 5 `symbol_digits`:
+  - 1.10090, 1.10100, 1.10110, 1.10120 or:
+  - 1.00000, 1.00005, 1.00010, 1.00015 or:
+  - 1.00015, 1.00030, 1.00045, 1.00060
+The idea is to use maximum possible zeroes at the end of decimal digits, eventually using `5` instead of 1-4 or 6-9 digits.
+Number of vertical bars may be dynamically determined as it is now (if it is not then you can introduce that feature).
+
+For the bottom labels:
+We want similar behavior as for left and right price labels. if user selected M1 period then we want to display the closest upper step of period that allows displaying vertical lines and labels, but with a fixed limit of lines, e.g., 25 vertical lines (bars/dates). So for M1 we will round up to the 5min period and the first bar should have vertical line with date e.g. 1 Jan 2000 00:00, second bar will be 1 Jan 2000 00:05.
+Note that currently vertical bars starts e.g. from 1 Jan 2000 00:06, which is wrong. Vertical bars should start from first bar available, but with date rounded as previously stated. So there could be a situation that first bar in data starts at 1 Jan 2000 00:03, but we need to display first vertical line before that bar with date 1 Jan 2000 00:00.
+
+## Indicator renaming
+
+We need a way to set a name for each of the indicators in chart configuration. Let there be ElInput component with the name of indicator similar as there is ElInput element for Chart name. Let the indicators' name be stored in the app roaming settings. When indicator is instantiated then we need to update the indicator name with the name of the typeId of indicator. We also want to display that indicator name in the chart popups.
+
+## Indicator on Indicator mode.
+
+In the `Runner.execute()` method we instantiate indicators configured for a chart via indicator factory method and then set the source of data for that indicator via `indicator.SetSource(getTimeframe(indicatorTimeframe));`
+so we essentially configure indicator to have time-frame indicator as parent indicator (source of data for instantiated indicator). Now we want to extend the functionality to allow running indicators over other indicators in
+the configured list of indicators. To accomplish that we will need additional ElSelect element under the `Time-frame` select per indicator named `Data source`. In such we will be able to select compatible indicators from the list of indicators in the chart that will be set as source for the configured indicator. In order to detect if the given indicator is compatible as a parent we need to instantiate both, current indicator and parent indicator via factory method and execute `lib.Tester.OnCheckIfSuitableDataSource(parent_indicator)` which should be exported from C++ via EmScripten (we didn't export it yet). Compatibility check could be done in the `Runner` class' method e.g., named `checkIndicatorSourceCompatibility(indicatorTypeId: string, parentIndicatorTypeId: string): bool`. Note that we have access to `Runner` instance per chart in the app's local state. `Runner` instances are created via `AppLocalState.mounted()` call. If there is no indicators that could be a source for the indicator then we just disable the ElSelect element for that indicator. Also, we don't allow indicator to be data source of it's own.
+
+In the #sym:checkIndicatorSourceCompatibility we need to provide parameters for both indicators, because compatibility check could also check parameters of both indicators. E.g., RSI indicator normally requries OHLC indicator as data source, but it could also work with a single-valued indicator as data source and then "Applied Price" selection will switch to value index selector.
+What we need to do: when indicator has `applied_price` parameter then we know that 
+
+## Additional grids for non-price charts.
+
+There must be a way to delegate indicators to its own chart grids. By default, when user adds an indicator to chart and that indicator is not a price indicator, but a range indicator then we need to create additional grid for that indicator under the grid of price-based indicators' chart. So what we want is to be able to have multiple grids and be able to attach indicators to specifig grid. Grids should be layed out vertically, so each grid is layed out underneath previous grid. Grids should have a close button above the top-right corner. There should be an "Add grid" button under all of the grids, so user can add additional grid. Grids should have the same width and height and initial grid. In future, the grid height will be stretchable. User should be able to move indicator on that grid via dragging indicator from the chart's configuration panel via existing drag icon and dropping into grid in the scene. 
