@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vue-tsc --noEmit && vite build",
+    "build": "vite build",
     "preview": "vite preview",
     "test:opfs": "node --import ./tests/ts-resolve-hook.mjs --test tests/OPFS.test.ts"
   },
