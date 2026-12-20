@@ -1,6 +1,6 @@
 import * as Gfx from 'three';
 
-import { read } from "original-fs";
+
 import { Color } from "three";
 import { Pass } from 'three/examples/jsm/Addons.js';
 

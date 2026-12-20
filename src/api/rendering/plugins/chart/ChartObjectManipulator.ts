@@ -124,6 +124,16 @@ export class ChartObjectManipulator extends RendererPlugin<ChartObjectManipulato
     /** Whether the button tooltip has been attached to the document. */
     private _buttonTooltipAttached: boolean = false;
 
+    // Stable listener references so unmounted() can remove exactly what mounted() added.
+    private readonly onKeyDown = (e: KeyboardEvent): void => this.handleKeyDown(e);
+    private readonly onKeyUp = (e: KeyboardEvent): void => this.handleKeyUp(e);
+    private readonly onMouseDown = (e: MouseEvent): void => this.handleMouseDown(e);
+    private readonly onMouseMove = (e: MouseEvent): void => this.handleMouseMove(e);
+    private readonly onMouseUp = (e: MouseEvent): void => this.handleMouseUp(e);
+    private readonly onBlur = (): void => this.handleBlur();
+    private readonly onMouseLeave = (): void => this.handleMouseLeave();
+    private readonly onWheel = (e: WheelEvent): void => this.handleWheel(e);
+
     /** Moves the button tooltip next to the mouse cursor. */
     private positionButtonTooltip = (event: MouseEvent): void => {
         this._buttonTooltip.style.left = `${event.pageX + 12}px`;
@@ -414,28 +424,33 @@ export class ChartObjectManipulator extends RendererPlugin<ChartObjectManipulato
      * @inheritdoc
      */
     public override mounted(canvas: HTMLCanvasElement): void {
-        window.addEventListener('keydown', this.handleKeyDown.bind(this));
-        window.addEventListener('keyup', this.handleKeyUp.bind(this));
-        canvas.addEventListener('mousedown', this.handleMouseDown.bind(this));
-        window.addEventListener('mousemove', this.handleMouseMove.bind(this));
-        window.addEventListener('mouseup', this.handleMouseUp.bind(this));
-        window.addEventListener('blur', this.handleBlur.bind(this));
-        canvas.addEventListener('mouseleave', this.handleMouseLeave.bind(this));
-        canvas.addEventListener('wheel', this.handleWheel.bind(this), { passive: false });
+        window.addEventListener('keydown', this.onKeyDown);
+        window.addEventListener('keyup', this.onKeyUp);
+        canvas.addEventListener('mousedown', this.onMouseDown);
+        window.addEventListener('mousemove', this.onMouseMove);
+        window.addEventListener('mouseup', this.onMouseUp);
+        window.addEventListener('blur', this.onBlur);
+        canvas.addEventListener('mouseleave', this.onMouseLeave);
+        canvas.addEventListener('wheel', this.onWheel, { passive: false });
     }
 
     /**
      * @inheritdoc
      */
     public override unmounted(canvas: HTMLCanvasElement): void {
-        window.removeEventListener('keydown', this.handleKeyDown);
-        window.removeEventListener('keyup', this.handleKeyUp);
-        canvas.removeEventListener('mousedown', this.handleMouseDown);
-        window.removeEventListener('mousemove', this.handleMouseMove);
-        window.removeEventListener('mouseup', this.handleMouseUp);
-        window.removeEventListener('blur', this.handleBlur);
-        canvas.removeEventListener('mouseleave', this.handleMouseLeave);
-        canvas.removeEventListener('wheel', this.handleWheel);
+        window.removeEventListener('keydown', this.onKeyDown);
+        window.removeEventListener('keyup', this.onKeyUp);
+        canvas.removeEventListener('mousedown', this.onMouseDown);
+        window.removeEventListener('mousemove', this.onMouseMove);
+        window.removeEventListener('mouseup', this.onMouseUp);
+        window.removeEventListener('blur', this.onBlur);
+        canvas.removeEventListener('mouseleave', this.onMouseLeave);
+        canvas.removeEventListener('wheel', this.onWheel);
+
+        document.removeEventListener('mousemove', this.positionButtonTooltip);
+        this._buttonTooltip.remove();
+        this._buttonTooltipAttached = false;
+        this.clearHoveredButton();
     }
 
     /**

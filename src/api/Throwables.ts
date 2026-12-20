@@ -1,9 +1,6 @@
-import type { Task } from "./Task";
-
 // Details for creating a Throwable.
 export type ThrowableDetails = {
     message: string;
-    task?: Task;
     scope?: string;
 };
 
@@ -12,9 +9,6 @@ export type ThrowableDetails = {
 //
 export class Throwable extends Error
 {
-    // Task associated with the error, if any (for example, if the error is caused by a task cancellation).
-    public readonly task: Task | undefined;
-
     // Scope where error happened, if any.
     public readonly scope: string | undefined;
 
@@ -25,7 +19,6 @@ export class Throwable extends Error
     constructor(details: ThrowableDetails) {
         super(details.message);
 
-        this.task = details.task;
         this.scope = details.scope;
         this.stack = (new Error(details.message)).stack;
         this.name = this.constructor.name;
@@ -82,7 +75,7 @@ export class RpcCallError extends Throwable {
 
 export class Unexpected extends Throwable {
     constructor(details: Partial<ThrowableDetails> = { message: '' }) {
-        super({ ...details, message: `Unexpected error happened` });
+        super({ ...details, message: details.message || `Unexpected error happened` });
     }
 }
 
@@ -94,18 +87,18 @@ export class Void extends Throwable {
 
 export class ConnectionError extends Throwable {
     constructor(details: Partial<ThrowableDetails> = { message: '' }) {
-        super({ ...details, message: `Connection error` });
+        super({ ...details, message: details.message || `Connection error` });
     }
 }
 
 export class QuotaExceeded extends Throwable {
     constructor(details: Partial<ThrowableDetails> = { message: '' }) {
-        super({ ...details, message: `Storage quota exceeded` });
+        super({ ...details, message: details.message || `Storage quota exceeded` });
     }
 }
 
 export class InvalidPath extends Throwable {
     constructor(details: Partial<ThrowableDetails> = { message: '' }) {
-        super({ ...details, message: `Invalid path` });
+        super({ ...details, message: details.message || `Invalid path` });
     }
 }

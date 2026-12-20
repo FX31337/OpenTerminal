@@ -42,7 +42,7 @@
     import { Prop, Watch } from 'vue-facing-decorator';
 
     // Capture-phase guard so the camera and hover plugins never see input while a chart is running.
-    const blockedEvents = ['keydown', 'keyup', 'mousemove'] as const;
+    const blockedEvents = ['keydown', 'mousemove'] as const;
 
     function blockCanvasInput(e: Event): void {
         if ((e.target as HTMLElement | null)?.closest?.('input, textarea, [contenteditable]'))
@@ -203,55 +203,8 @@
             */
         }
 
-        // Handles drawing, erasing, or previewing a pixel at the mouse cursor position.
-        // Draw mode: left button held or left click. Erase mode: right button held or right click.
-        // Preview mode: no button held (hover). Skipped entirely when alt is pressed.
-        // Returns true if a mesh was hit and a pixel operation was performed or previewed.
-        handlePixelInteraction(e: MouseEvent): boolean {
-            const isDrawing = e.buttons === 1 || (e.type === 'click' && e.button === 0);
-            const isErasing = e.buttons === 2 || (e.type === 'click' && e.button === 2);
-
-            const mainRendererPass = this.renderer.getRenderPass('main');
-            const layersRendererPass = this.renderer.getRenderPass('layers');
-            const objectPicker = layersRendererPass?.getPlugin(ObjectPicker);
-
-            if (!objectPicker)
-            return false;
-
-            const viewportPos = this.renderer.clientToViewport(new Gfx.Vector2(e.clientX, e.clientY));
-            const result = objectPicker.pick(mainRendererPass?.scene!, mainRendererPass?.camera!, viewportPos);
-            const meshes = result?.filter(i => i.object instanceof Gfx.Mesh);
-
-            if (!meshes?.length)
-            return false;
-
-            for (const mesh of meshes) {
-                if (!mesh.uv)
-                continue;
-
-                const layerRect = new Gfx.Vector4();
-                this.rootLayer.getRect(layerRect);
-                const coords = new Gfx.Vector2(
-                mesh.uv.x * layerRect.z - layerRect.x,
-                mesh.uv.y * layerRect.w + layerRect.y,
-                );
-
-                if (isDrawing)
-                this.rootLayer.drawPixel(TextureIndex.Diffuse, coords, new Gfx.Color(1, 0, 0), 1);
-                else if (isErasing)
-                this.rootLayer.clearPixel(TextureIndex.Diffuse, coords);
-                else
-                // No button held: show a preview pixel at hover position.
-                this.rootLayer.drawPixel(TextureIndex.Diffuse, coords, new Gfx.Color(1, 0, 0), 1, true);
-
-                return true;
-            }
-
-            return false;
-        }
-
         beforeUnmount() {
-            cancelAnimationFrame(this.animationId)
+            this.renderer.native.setAnimationLoop(null)
             this.renderer.native.dispose()
         }
     }

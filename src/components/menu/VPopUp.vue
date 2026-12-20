@@ -93,6 +93,9 @@
     // OverlayScrollbars instance, alive while the popup is visible.
     private osInstance: { destroy: () => void } | null = null;
 
+    // Timer that defers document listener registration after open().
+    private openTimer: ReturnType<typeof setTimeout> | null = null;
+
     // Computed style for the popup element based on the current position and size props.
     get popupStyle(): Record<string, string>
     {
@@ -127,6 +130,7 @@
     // Opens the popup near the given viewport coordinates,
     // clamped to stay at least 15 px inside the window on all sides.
     open(x: number, y: number, triggerEl?: HTMLElement, component?: any, data?: Record<string, any>): void {
+      this.cancelOpenTimer();
       this.positioned = false;
       this.posX = 0;
       this.posY = 0;
@@ -139,7 +143,7 @@
 
       nextTick(() => {
         const el = this.$refs.popupEl as HTMLElement | undefined;
-        if (!el) return;
+        if (!el || !this.visible) return;
 
         const PADDING = 15;
         const rect = el.getBoundingClientRect();
@@ -168,13 +172,18 @@
 
         this.positioned = true;
 
+        this.osInstance?.destroy();
         this.osInstance = OverlayScrollbars(el, { scrollbars: { autoHide: 'never' } });
 
         this.removeListeners();
 
         // Defer listener registration so the event that triggered open() doesn't
         // immediately close the popup.
-        setTimeout(() => {
+        this.openTimer = setTimeout(() => {
+          this.openTimer = null;
+
+          if (!this.visible) return;
+
           this.documentClickListener = (e: MouseEvent) => {
             if (this.closeOnClick) {
               this.close();
@@ -196,6 +205,7 @@
 
     // Closes the popup.
     close(): void {
+      this.cancelOpenTimer();
       this.osInstance?.destroy();
       this.osInstance          = null;
       this.visible             = false;
@@ -219,6 +229,12 @@
       this.triggerClass.split(/\s+/).filter(Boolean).forEach(c => this.triggerEl!.classList.remove(c));
     }
 
+    private cancelOpenTimer(): void {
+      if (this.openTimer === null) return;
+      clearTimeout(this.openTimer);
+      this.openTimer = null;
+    }
+
     private removeListeners(): void {
       if (this.documentClickListener) {
         document.removeEventListener('click',   this.documentClickListener);
@@ -231,7 +247,7 @@
     }
 
     unmounted(): void {
-      this.removeListeners();
+      this.close();
     }
   }
 

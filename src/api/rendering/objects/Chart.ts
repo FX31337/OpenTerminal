@@ -74,6 +74,9 @@ export class Chart extends Gfx.Object3D
         for (const pane of this.panes)
             pane.dispose();
 
+        this._domBarHover.remove();
+        document.removeEventListener('mousemove', this.positionBarHover);
+
         for (const mesh of this.hoverColumnMeshes.values()) {
             this.remove(mesh);
             mesh.geometry.dispose();
@@ -785,9 +788,6 @@ export class Chart extends Gfx.Object3D
     public getIndicatorDropTargetAt(localX: number, localY: number): ChartIndicatorDropTarget | null {
         const stacked = this.panes.filter(pane => !pane.detached);
 
-        if (stacked.length === 0)
-            return null;
-
         // A detached pane sits wherever the user put it, so it is resolved from its own box before
         // the stack is considered — otherwise a pane dragged above the stack would be shadowed by
         // the "insert above the topmost grid" zone.
@@ -800,6 +800,9 @@ export class Chart extends Gfx.Object3D
             if (localX >= box.min.x && localX <= box.max.x && localY >= box.min.y && localY <= box.max.y)
                 return { kind: 'pane', pane };
         }
+
+        if (stacked.length === 0)
+            return null;
 
         const halfWidth = this.numInitialBars * (this.barWidth + this.barSpacing) / 2;
 
@@ -875,6 +878,8 @@ export class Chart extends Gfx.Object3D
      * @param index Position in the stack, 0 = topmost.
      */
     public attachPaneAt(pane: ChartPane, index: number): void {
+        const wasDetached = pane.detached;
+
         pane.attach();
 
         // Move the pane to its new position in the list, so the stack order matches the drop.
@@ -884,6 +889,12 @@ export class Chart extends Gfx.Object3D
             this.panes.splice(current, 1);
 
         const stacked = this.panes.filter(candidate => !candidate.detached);
+
+        // The index was computed while a stacked pane was still in the list; removing it shifts
+        // every later slot down by one.
+        if (!wasDetached && current >= 0 && current < index)
+            index--;
+
         const target = stacked[index] ?? null;
         const insertAt = target ? this.panes.indexOf(target) : this.panes.length;
 
@@ -1344,21 +1355,21 @@ export class Chart extends Gfx.Object3D
     /**
      * Returns the start time of the series, or null if there is no data.
      */
-    public get startTime(): DateTime | null {
+    public get startTime(): Date | null {
         if (this.series.length === 0 || this.series[0].bars.length === 0)
             return null;
         
-        return new DateTime(this.series[0].bars[0].time_ms);
+        return new Date(this.series[0].bars[0].time_ms);
     }
 
     /**
      * Returns the end time of the series, or null if there is no data.
      */
-    public get endTime(): DateTime | null {
+    public get endTime(): Date | null {
         if (this.series.length === 0 || this.series[0].bars.length === 0)
             return null;
         
-        return new DateTime(this.series[0].bars[this.series[0].bars.length - 1].time_ms);
+        return new Date(this.series[0].bars[this.series[0].bars.length - 1].time_ms);
     }
 
     /**

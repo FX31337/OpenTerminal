@@ -124,12 +124,31 @@ export async function renameAppProject(name: string, newName: string): Promise<s
         return normalizedNewName;
 
     // A case-only rename may address the same file on a case-insensitive filesystem, where moving
-    // would overwrite the source with itself. Reading the data first keeps it safe.
+    // would overwrite the source with itself. Stage the file under a temporary name so the original
+    // can be restored if the rename fails.
     if (from.toLowerCase() === to.toLowerCase()) {
         const data = await (await opfs.getFile(from)).arrayBuffer();
+        const temporary = appProjectPath(`.rename-${Date.now().toString(36)}`);
 
-        await opfs.removeFile(from);
-        await opfs.storeFile(to, data);
+        await opfs.storeFile(temporary, data);
+
+        try {
+            await opfs.removeFile(from);
+
+            // On a case-sensitive filesystem the destination may still exist as a separate entry.
+            if (await opfs.getEntryKind(to) !== null) {
+                throw new InvalidPath({
+                    message: `Project "${normalizedNewName}" already exists`,
+                    scope: "AppProjects.rename",
+                });
+            }
+
+            await opfs.moveEntry(temporary, to);
+        }
+        catch (error) {
+            await opfs.moveEntry(temporary, from).catch(() => undefined);
+            throw error;
+        }
 
         return normalizedNewName;
     }

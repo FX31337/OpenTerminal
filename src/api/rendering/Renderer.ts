@@ -64,6 +64,11 @@ export class Renderer
         this._isPointerOver = false;
     };
 
+    /** Prevents the browser context menu on the canvas. */
+    private handleContextMenu = (e: Event): void => {
+        e.preventDefault();
+    };
+
     /**
      * Custom renderer class that extends THREE.WebGLRenderer
      */
@@ -179,7 +184,7 @@ export class Renderer
             container.appendChild(this.native.domElement);
 
         // Disabling context menu on right click for the canvas to prevent default browser context menu.
-        this.native.domElement.addEventListener('contextmenu', (e) => e.preventDefault());
+        this.native.domElement.addEventListener('contextmenu', this.handleContextMenu);
         this.native.domElement.style.position = 'absolute';
         this.native.domElement.style.top = '0';
         this.native.domElement.style.left = '0';

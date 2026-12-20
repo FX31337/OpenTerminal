@@ -854,6 +854,14 @@ export class ChartGrid extends Gfx.Object3D
         document.removeEventListener('mousemove', this.positionLastPriceHover);
         this.lastPriceHoverAttached = false;
         this.lastPriceLabelHovered = false;
+
+        this.gfxGridLines.geometry.dispose();
+
+        const material = this.gfxGridLines.material;
+        if (Array.isArray(material))
+            material.forEach(item => item.dispose());
+        else
+            material.dispose();
     }
 
     /**

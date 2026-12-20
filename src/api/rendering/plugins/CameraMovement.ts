@@ -46,6 +46,16 @@ export class CameraMovement extends RendererPlugin<CameraMovementOptions>
     // Whether the mouse is currently being dragged for camera panning.
     private isPanning = false;
 
+    // Stable listener references so unmounted() can remove exactly what mounted() added.
+    private readonly onKeyDown = (e: KeyboardEvent): void => this.handleKeyDown(e);
+    private readonly onKeyUp = (e: KeyboardEvent): void => this.handleKeyUp(e);
+    private readonly onMouseDown = (e: MouseEvent): void => this.handleMouseDown(e);
+    private readonly onMouseDownBlur = (): void => { (document.activeElement as HTMLElement | null)?.blur(); };
+    private readonly onMouseMove = (e: MouseEvent): void => this.handleMouseMove(e);
+    private readonly onMouseUp = (e: MouseEvent): void => this.handleMouseUp(e);
+    private readonly onBlur = (): void => this.handleBlur();
+    private readonly onWheel = (e: WheelEvent): void => this.handleWheel(e);
+
     /**
      * Creates a new CameraMovement plugin instance.
      * @param rendererPass The render pass that this plugin is attached to.
@@ -60,31 +70,32 @@ export class CameraMovement extends RendererPlugin<CameraMovementOptions>
      * @inheritdoc
      */
     public override mounted(canvas: HTMLCanvasElement): void {
-        window.addEventListener('keydown', this.handleKeyDown.bind(this));
-        window.addEventListener('keyup', this.handleKeyUp.bind(this));
-        canvas.addEventListener('mousedown', this.handleMouseDown.bind(this));
-        canvas.addEventListener('mousedown', () => (document.activeElement as HTMLElement | null)?.blur());
-        window.addEventListener('mousemove', this.handleMouseMove.bind(this));
-        window.addEventListener('mouseup', this.handleMouseUp.bind(this));
-        window.addEventListener('blur', this.handleBlur.bind(this));
+        window.addEventListener('keydown', this.onKeyDown);
+        window.addEventListener('keyup', this.onKeyUp);
+        canvas.addEventListener('mousedown', this.onMouseDown);
+        canvas.addEventListener('mousedown', this.onMouseDownBlur);
+        window.addEventListener('mousemove', this.onMouseMove);
+        window.addEventListener('mouseup', this.onMouseUp);
+        window.addEventListener('blur', this.onBlur);
 
         if (this.options?.enableScrollZoom)
-            canvas.addEventListener('wheel', this.handleWheel.bind(this), { passive: false });
+            canvas.addEventListener('wheel', this.onWheel, { passive: false });
     }
 
     /**
      * @inheritdoc
      */
     public override unmounted(canvas: HTMLCanvasElement): void {
-        window.removeEventListener('keydown', this.handleKeyDown);
-        window.removeEventListener('keyup', this.handleKeyUp);
-        canvas.removeEventListener('mousedown', this.handleMouseDown);
-        window.removeEventListener('mousemove', this.handleMouseMove);
-        window.removeEventListener('mouseup', this.handleMouseUp);
-        window.removeEventListener('blur', this.handleBlur);
+        window.removeEventListener('keydown', this.onKeyDown);
+        window.removeEventListener('keyup', this.onKeyUp);
+        canvas.removeEventListener('mousedown', this.onMouseDown);
+        canvas.removeEventListener('mousedown', this.onMouseDownBlur);
+        window.removeEventListener('mousemove', this.onMouseMove);
+        window.removeEventListener('mouseup', this.onMouseUp);
+        window.removeEventListener('blur', this.onBlur);
 
         if (this.options?.enableScrollZoom)
-            canvas.removeEventListener('wheel', this.handleWheel);
+            canvas.removeEventListener('wheel', this.onWheel);
     }
 
     /**
@@ -282,7 +293,8 @@ export class CameraMovement extends RendererPlugin<CameraMovementOptions>
         }
 
         // Left button (over empty canvas), Alt + left, or right button: orbit-style rotation.
-        if ((this.isAltPressed && this.isDragging) || e.buttons === 2 || (this.isDragging && (e.buttons & 1))) {
+        // Alt + both buttons is panning, so it must not enter the rotation branch first.
+        if (!(this.isAltPressed && e.buttons >= 3) && ((this.isAltPressed && this.isDragging) || e.buttons === 2 || (this.isDragging && (e.buttons & 1)))) {
             const { yaw, pitch } = this.getRotationDelta(e);
 
             // The right button rotates in the opposite direction to the left one, so the two

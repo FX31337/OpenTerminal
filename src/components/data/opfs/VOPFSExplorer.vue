@@ -333,7 +333,7 @@
             return this.panels.find(panel => panel.id === this.activePanelId) ?? this.panels[0];
         }
 
-        public get otherPanel(): ExplorerPanel {
+        public get otherPanel(): ExplorerPanel | undefined {
             return this.panels.find(panel => panel.id !== this.activePanelId) ?? this.panels[1];
         }
 
@@ -614,7 +614,14 @@
                         break;
                     }
 
-                    this.activePanelId = this.otherPanel.id;
+                    const otherPanel = this.otherPanel;
+
+                    if (!otherPanel) {
+                        handled = false;
+                        break;
+                    }
+
+                    this.activePanelId = otherPanel.id;
                     this.scrollSelectionIntoView(this.activePanel);
                     break;
 
@@ -785,6 +792,15 @@
             await opfs.moveEntry(entry.fullPath, temporary);
 
             try {
+                // On a case-sensitive filesystem the destination may still exist as a separate
+                // entry, even though it only differs in case from the source.
+                if (await opfs.getEntryKind(destination) !== null) {
+                    throw new InvalidPath({
+                        message: `"${destination}" already exists`,
+                        scope: 'VOPFSExplorer.rename'
+                    });
+                }
+
                 await opfs.moveEntry(temporary, destination);
             }
             catch (error) {
@@ -797,14 +813,15 @@
 
         public openCopyDialog(): void {
             const entry = this.selectedEntry;
+            const otherPanel = this.otherPanel;
 
-            if (!entry || entry.kind === 'parent')
+            if (!entry || entry.kind === 'parent' || !otherPanel)
                 return;
 
             this.openPrompt({
                 title: 'Copy',
                 label: `Copy "${entry.name}" to:`,
-                value: this.joinPath(this.otherPanel.path, entry.name),
+                value: this.joinPath(otherPanel.path, entry.name),
                 confirmLabel: 'Copy',
                 action: async (destination) => {
                     await opfs.copyEntry(entry.fullPath, destination);
@@ -815,14 +832,15 @@
 
         public openMoveDialog(): void {
             const entry = this.selectedEntry;
+            const otherPanel = this.otherPanel;
 
-            if (!entry || entry.kind === 'parent')
+            if (!entry || entry.kind === 'parent' || !otherPanel)
                 return;
 
             this.openPrompt({
                 title: 'Move',
                 label: `Move "${entry.name}" to:`,
-                value: this.joinPath(this.otherPanel.path, entry.name),
+                value: this.joinPath(otherPanel.path, entry.name),
                 confirmLabel: 'Move',
                 action: async (destination) => {
                     await opfs.moveEntry(entry.fullPath, destination);

@@ -376,7 +376,7 @@ export class OPFS {
      * @param from Source path relative to the OPFS root.
      * @param to Destination path relative to the OPFS root. Missing parents are created.
      * @throws {NotFound} When the source does not exist.
-     * @throws {InvalidPath} When the destination is inside the source directory.
+     * @throws {InvalidPath} When the destination is inside or an ancestor of the source directory.
      */
     public async copyEntry(from: string, to: string): Promise<void> {
         const scope = "OPFS.copyEntry";
@@ -389,6 +389,10 @@ export class OPFS {
 
         if (destination === source) {
             return;
+        }
+
+        if (destination === "" || source.startsWith(`${destination}/`)) {
+            throw new InvalidPath({ message: `Cannot copy "${from}" into its ancestor`, scope });
         }
 
         if (destination.startsWith(`${source}/`)) {
@@ -422,7 +426,7 @@ export class OPFS {
      * @param from Source path relative to the OPFS root.
      * @param to Destination path relative to the OPFS root. Missing parents are created.
      * @throws {NotFound} When the source does not exist.
-     * @throws {InvalidPath} When the destination is inside the source directory.
+     * @throws {InvalidPath} When the destination is inside or an ancestor of the source directory.
      */
     public async moveEntry(from: string, to: string): Promise<void> {
         const scope = "OPFS.moveEntry";
@@ -435,6 +439,10 @@ export class OPFS {
 
         if (destination === source) {
             return;
+        }
+
+        if (destination === "" || source.startsWith(`${destination}/`)) {
+            throw new InvalidPath({ message: `Cannot move "${from}" into its ancestor`, scope });
         }
 
         if (destination.startsWith(`${source}/`)) {

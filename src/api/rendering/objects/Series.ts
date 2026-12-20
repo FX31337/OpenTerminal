@@ -916,7 +916,7 @@ export class Series extends Gfx.Object3D
             this.cubeMesh.setMatrixAt(barIdx, bar.getMatrix());
             this.updateCubePickMatrix(barIdx, bar.getMatrix());
 
-            this._tempColor.set(bar.displayColor.r, bar.displayColor.g, bar.displayColor.b);
+            this._tempColor.copy(bar.displayColor);
 
             this.cubeMesh.setColorAt(barIdx, this._tempColor);
 
@@ -1327,7 +1327,7 @@ export class Series extends Gfx.Object3D
 
         for (let i = 0; i < this.numBarsAllocated; i++) {
             const bar = this.bars[i];
-            const o = i > 0 ? this.bars[i - 1].c : Math.random() * 0.2;
+            const o = i > 0 ? this.bars[i - 1].values[3] : Math.random() * 0.2;
             const h = o + Math.random() * 0.2;
             const l = o - Math.random() * 0.2;
             const c = l + Math.random() * (h - l);
@@ -1484,7 +1484,7 @@ export class Series extends Gfx.Object3D
                 bar.displayColor.b = 0.5;
             }
 
-            this._tempColor.set(bar.displayColor.r, bar.displayColor.g, bar.displayColor.b);
+            this._tempColor.copy(bar.displayColor);
 
             this.cubeMesh.setColorAt(barIndex, this._tempColor);
 
