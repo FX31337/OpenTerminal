@@ -1,0 +1,26 @@
+.attribute {
+    display: flex;
+    flex-direction: row;
+    + .attribute {
+        margin-top: 1rem;
+    }
+}
+
+.attribute-label {
+    @apply pr-4;
+    color: #888 !important;
+    display: flex;
+    vertical-align: middle;
+    min-width: 150px;
+    max-width: 250px;
+    align-items: center;
+    padding-top: 2px;
+    align-self: flex-start;
+    justify-content: flex-end;
+}
+
+.attribute-value {
+    display: flex;
+    align-items: center;
+    width: 100%;
+}
